@@ -2468,17 +2468,31 @@ function useNotifier(events){
  * the phase (working/idle) is React state. The backend just records the
  * timestamps so the admin can see who was online when.
  * ========================================================================== */
+// A refresh keeps the shift: its id and counters are saved in this browser every few seconds
+// and picked up again on reload (same person, same day, saved in the last 6 hours).
+const SHIFT_KEY="reactivify.shift";
+function savedShift(user){
+  try{
+    const v=JSON.parse(localStorage.getItem(SHIFT_KEY)||"null");
+    if(v && user && v.user===user && v.sid && Date.now()-v.at<6*3600000 && istDayOf(v.at)===istDayOf(Date.now())) return v;
+  }catch(e){}
+  return null;
+}
+function keepShift(v){ try{ if(v) localStorage.setItem(SHIFT_KEY,JSON.stringify(v)); else localStorage.removeItem(SHIFT_KEY); }catch(e){} }
 function useWorkSession(user, enabled){
-  const sidRef = useRef(null);
-  const [phase,setPhase] = useState("pending");      // pending | working | idle
-  const phaseRef = useRef("pending");
-  const workRef = useRef(0), idleRef = useRef(0);
+  const restored = useRef(undefined);
+  if(restored.current===undefined) restored.current = enabled ? savedShift(user) : null;
+  const sv = restored.current;
+  const sidRef = useRef(sv?sv.sid:null);
+  const [phase,setPhase] = useState(sv?"working":"pending");      // pending | working | idle
+  const phaseRef = useRef(sv?"working":"pending");
+  const workRef = useRef(sv?sv.work:0), idleRef = useRef(sv?sv.idle:0);
   const lastActRef = useRef(Date.now());
   useEffect(()=>{ phaseRef.current = phase; },[phase]);
 
   // Reset everything when the session is disabled (admin / logged out).
   useEffect(()=>{
-    if(!enabled){ sidRef.current=null; workRef.current=0; idleRef.current=0; lastActRef.current=Date.now(); setPhase("pending"); }
+    if(!enabled){ if(sidRef.current) keepShift(null); sidRef.current=null; workRef.current=0; idleRef.current=0; lastActRef.current=Date.now(); setPhase("pending"); }
   },[enabled,user]);
 
   const start = useCallback(async ()=>{
@@ -2486,6 +2500,7 @@ function useWorkSession(user, enabled){
     sidRef.current = sid;
     workRef.current=0; idleRef.current=0; lastActRef.current=Date.now();
     setPhase("working");
+    keepShift({user:user, sid:sid, work:0, idle:0, at:Date.now()});
     try{ await apiPost({action:"sessionStart", sid, intern:user}); }catch(e){}
   },[user]);
 
@@ -2496,6 +2511,7 @@ function useWorkSession(user, enabled){
   },[user]);
 
   const end = useCallback(async (extra)=>{
+    keepShift(null);
     try{ await apiPost(Object.assign({action:"sessionEnd", sid:sidRef.current, intern:user, workSec:workRef.current, idleSec:idleRef.current}, extra||{})); }catch(e){}
   },[user]);
 
@@ -2517,9 +2533,10 @@ function useWorkSession(user, enabled){
       const p=phaseRef.current;
       if(p==="working"){ workRef.current++; if(Date.now()-lastActRef.current>IDLE_MS) setPhase("idle"); }
       else if(p==="idle"){ idleRef.current++; }
+      if(sidRef.current && (workRef.current+idleRef.current)%5===0) keepShift({user:user, sid:sidRef.current, work:workRef.current, idle:idleRef.current, at:Date.now()});
     },1000);
     return ()=>clearInterval(id);
-  },[enabled]);
+  },[enabled,user]);
 
   // Tell the server the moment we flip to idle.
   useEffect(()=>{
@@ -2541,9 +2558,11 @@ function useWorkSession(user, enabled){
 }
 
 /* ================== ROOT ================== */
+const WHO_KEY="reactivify.who";
 function App(){
-  const [user,setUser]=useState(null);
-  const [adminAuthed,setAdminAuthed]=useState(false);
+  const [user,setUser]=useState(function(){ try{ return localStorage.getItem(WHO_KEY)||null; }catch(e){ return null; } });
+  useEffect(function(){ try{ if(user) localStorage.setItem(WHO_KEY,user); else localStorage.removeItem(WHO_KEY); }catch(e){} },[user]);
+  const [adminAuthed,setAdminAuthed]=useState(function(){ return !!getAdminKey(); });
   const [leads,setLeads]=useState([]);
   _setLeadsRef = setLeads;
   _leadsNow = leads;

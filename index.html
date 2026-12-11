@@ -1441,6 +1441,14 @@ function saveStatusChange(leadPatch,intern,status,choice){
 }
 // "Busy, call back later" button: the lead goes to Callbacks (no fixed time) with a note.
 const BUSY_NOTE="Busy right now, call back later";
+const BUSY_OPT="__busy";   // dropdown value; saves as Call Back + the note
+function outcomeOptions(list){
+  return list.reduce(function(a,o){
+    a.push(<option key={o} value={o}>{o}</option>);
+    if(o==="Call Back") a.push(<option key={BUSY_OPT} value={BUSY_OPT}>⏰ Busy right now, call back later</option>);
+    return a;
+  },[]);
+}
 function busyCallBack(l,actor,notify){
   const patch={ID:l.ID, Status:"Call Back", "Followup Date":"", "Followup Time":"", "Followup Sent":""};
   const entry="["+nowStamp()+(actor?(" · "+actor):"")+"] ⏰ "+BUSY_NOTE;
@@ -5143,14 +5151,13 @@ function InternListItem({l,refresh,notify,onEdit,actor,user}){
       </div>
       <div className="mt-1.5 flex items-center gap-2 flex-wrap">
         <PriorityRating lead={l} refresh={refresh} notify={notify}/>
-        <select value={pendingStatus} onChange={e=>setPendingStatus(e.target.value)} disabled={saving}
+        <select value={pendingStatus} onChange={e=>{ if(e.target.value===BUSY_OPT) busyCallBack(l,actor,notify); else setPendingStatus(e.target.value); }} disabled={saving}
           className={"border rounded-lg px-2 py-1 text-xs bg-white font-medium "+(statusChanged?"border-indigo-400 ring-1 ring-indigo-200":"border-slate-300")}>
-          {["New"].concat(OUTCOMES).map(o=><option key={o}>{o}</option>)}
+          {outcomeOptions(["New"].concat(OUTCOMES))}
         </select>
         {!open && <button onClick={()=>setOpen(true)} className="text-xs text-indigo-700 px-2 py-1 rounded-lg bg-indigo-50">📝 Note</button>}
         {canAgain && !again && <button onClick={callAgain} title={"Called again, same result: counts one more call as “"+statusOf(l)+"”"} className="text-xs text-green-700 px-2 py-1 rounded-lg bg-green-50 border border-green-200">📞 +1 call</button>}
         {again && <span className="text-xs text-green-700 flex items-center gap-1">✓ +1 call <button onClick={undoAgain} className="underline text-slate-500 px-1">Undo</button></span>}
-        {!isCallback(l) && <button onClick={()=>busyCallBack(l,actor,notify)} disabled={saving} title="They're busy: moves this lead to Callbacks with a note" className="text-xs text-violet-700 px-2 py-1 rounded-lg bg-violet-50 border border-violet-200">⏰ Busy, call later</button>}
         {dirty && <button onClick={commit} disabled={saving} className="text-xs px-3 py-1 rounded-lg bg-indigo-600 text-white disabled:opacity-40">{saving?"…":"Save"}</button>}
       </div>
       {countable && <CallChoice choice={choice} intern={l["Assigned To"]||""}/>}
@@ -5297,6 +5304,7 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
     setPicker(null);
   }
   function onOutcomeChange(v){
+    if(v===BUSY_OPT){ setPicker(null); save({"Followup Date":"","Followup Time":"","Followup Sent":""},{outcome:"Call Back", addNote:"⏰ "+BUSY_NOTE, msg:"Busy: moved to Callbacks ⏰"}); return; }
     if(v==="Lost"){
       setOutcome(v); setPicker(null);
       askLost(lead).then(function(info){
@@ -5418,9 +5426,7 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
 
       <div className="space-y-2">
         <select value={outcome} onChange={e=>onOutcomeChange(e.target.value)} className={"w-full border rounded-xl px-3 py-2 "+(outcome?"border-indigo-400 ring-2 ring-indigo-100 font-semibold":"")}>
-          <option value="">— Select outcome —</option>{OUTCOMES.map(o=><option key={o}>{o}</option>)}</select>
-        {outcome!=="Call Back" && <button onClick={()=>save({"Followup Date":"","Followup Time":"","Followup Sent":""},{outcome:"Call Back", addNote:"⏰ "+BUSY_NOTE, msg:"Busy: moved to Callbacks ⏰"})} disabled={saving}
-          className="w-full py-2 rounded-xl bg-violet-50 border border-violet-200 text-violet-700 text-sm font-semibold">⏰ Busy right now, call back later</button>}
+          <option value="">— Select outcome —</option>{outcomeOptions(OUTCOMES)}</select>
         {outcome==="Call Back" &&
           <div className="rounded-xl bg-violet-50 border border-violet-100 p-3 flex items-center gap-2 flex-wrap game-fade">
             <span className="text-sm font-semibold text-violet-800">📞 Call back</span>

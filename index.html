@@ -109,7 +109,7 @@ const IDLE_MS = 120000;   // 2 minutes
 // Time of this browser's last real write (from the Worker's clock when available).
 // Sent with reads so a cached copy older than our own write is never served back to us.
 let _lastWriteAt=0;
-const NO_SYNC_ACTIONS={sessionPing:1,sessionStart:1,sessionEnd:1,deviceCheck:1,deviceStatus:1,adminAuth:1,reconcile:1,markNoRecording:1};
+const NO_SYNC_ACTIONS={sessionPing:1,sessionStart:1,sessionEnd:1,deviceCheck:1,deviceStatus:1,adminAuth:1,reconcile:1,markNoRecording:1,getRecordings:1,playRecording:1,getTranscript:1,scanRecordings:1};
 async function apiGet(action, extraQuery){
   const since=(_lastWriteAt && /^(list|bootstrap|getStats|getSessions|getDevices|getDailyCalls)$/.test(action)) ? ("&since="+_lastWriteAt) : "";
   const q = "?action=" + action + (extraQuery||"") + since;
@@ -3171,35 +3171,224 @@ function QuickSchedule({leads,user,refresh,notify}){
   );
 }
 
-/* ============ CALL RECORDINGS + AI COACHING ============ */
-function RecordingsPanel({notify,refresh}){
-  const [busy,setBusy]=useState("");
-  const [msg,setMsg]=useState("");
-  async function sync(){
-    setBusy("sync"); setMsg("Scanning Drive…");
-    const res=await apiPost({action:"attachRecordings"});
-    setBusy("");
-    if(res.ok&&!res.error){ setMsg("✓ Attached "+res.attached+" recording link(s) · scanned "+res.scanned+" file(s) · "+res.unmatched+" unmatched"); refresh(); }
-    else setMsg("⚠ "+(res.error||"Failed — check the Drive folder is shared with the tool's account."));
+/* ============ CALL LOGS: every call of a day, with its recording + coaching ============ */
+// Calls come from the call-time log. Recordings and coaching come from the backend's "Call Recordings"
+// tab, filled every night from Google Drive (admins can also tap "Scan now").
+function recPost(p){ return apiPost(Object.assign({deviceId:getDeviceId()},p)); }
+const _recAudio={};   // recording id -> playable address, so a second play is instant
+function recTime(t){ return new Date(t).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"}); }
+function shiftIso(iso,n){ const d=new Date(iso+"T00:00:00Z"); d.setUTCDate(d.getUTCDate()+n); return d.toISOString().slice(0,10); }
+function dayTitle(iso){ const t=todayISO(); return iso===t?"Today":iso===shiftIso(t,-1)?"Yesterday":new Date(iso+"T00:00:00").toLocaleDateString([],{weekday:"short",day:"numeric",month:"short"}); }
+
+function RecPlayer({rec,playing,setPlaying}){
+  const [st,setSt]=useState({busy:false, err:"", url:_recAudio[rec.id]||""});
+  const [speed,setSpeed]=useState(1);
+  const el=useRef(null), alive=useRef(true);
+  useEffect(function(){ alive.current=true; return function(){ alive.current=false; }; },[]);
+  const on=playing===rec.id;
+  useEffect(function(){ if(!on && el.current) el.current.pause(); },[on]);
+  useEffect(function(){ if(el.current) el.current.playbackRate=speed; },[speed,st.url]);
+  async function play(){
+    setPlaying(rec.id);
+    if(st.url){ if(el.current) el.current.play().catch(function(){}); return; }
+    setSt({busy:true, err:"", url:""});
+    const r=await recPost({action:"playRecording", id:rec.id});
+    let next;
+    if(r && r.ok && r.data){
+      try{
+        const bin=atob(r.data), bytes=new Uint8Array(bin.length);
+        for(let i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i);
+        _recAudio[rec.id]=URL.createObjectURL(new Blob([bytes],{type:r.mime}));
+        next={busy:false, err:"", url:_recAudio[rec.id]};
+      }catch(e){ next={busy:false, err:"Couldn't open this recording.", url:""}; }
+    } else next={busy:false, err:(r&&r.error)||"Couldn't load this recording.", url:""};
+    if(alive.current) setSt(next);
   }
-  async function coach(){
-    setBusy("coach"); setMsg("Transcribing & coaching today's calls… this can take a minute.");
-    const res=await apiPost({action:"coachCalls", onlyToday:true});
-    setBusy("");
-    if(res.ok&&!res.error){ setMsg("✓ Coached "+res.coached+" call(s)"+(res.remaining?(" · "+res.remaining+" left, press again"):"")+(res.errors?(" · "+res.errors+" errors"):"")); refresh(); }
-    else setMsg("⚠ "+(res.error||"Failed"));
+  if(st.url) return (
+    <div className="flex items-center gap-2 w-full sm:w-auto">
+      <audio ref={el} src={st.url} controls autoPlay={on} onPlay={()=>setPlaying(rec.id)} onError={()=>setSt({busy:false, err:"This browser can't play this file type.", url:""})} className="h-9 flex-1 sm:w-72"/>
+      <button onClick={()=>setSpeed(speed===1?1.5:speed===1.5?2:1)} title="Playback speed" className="px-2 py-1 rounded-lg bg-slate-100 text-xs font-semibold tabular-nums">{speed}×</button>
+    </div>);
+  return (
+    <div className="flex items-center gap-2 flex-wrap">
+      <button onClick={play} disabled={st.busy} className="px-3 py-1.5 rounded-full bg-indigo-600 text-white text-xs font-semibold disabled:opacity-60">{st.busy?"Loading…":"▶ Play"}</button>
+      {st.err && <span className="text-xs text-red-600">{st.err}</span>}
+    </div>);
+}
+function scoreTone(n){ return n>=8?"bg-emerald-100 text-emerald-800":n>=5?"bg-amber-100 text-amber-800":"bg-rose-100 text-rose-800"; }
+function RecCoaching({rec,coachingOn}){
+  const [open,setOpen]=useState(false);
+  const [text,setText]=useState(null);
+  const c=rec.coaching;
+  async function loadText(){
+    if(text!==null){ setText(null); return; }
+    setText("Loading…");
+    const r=await recPost({action:"getTranscript", id:rec.id});
+    setText(r&&r.ok ? (r.text||"(empty)") : ((r&&r.error)||"Couldn't load the text."));
+  }
+  if(!c){
+    const why={"too short":"Too short to coach","too long":"Recording too big to coach","failed":"Coaching didn't work for this one","skipped":""}[rec.state];
+    const msg=why!==undefined ? why : rec.match==="none" ? "" : coachingOn ? "Coaching comes after tonight's run" : "";
+    return msg ? <div className="text-xs text-slate-400">{msg}</div> : null;
+  }
+  const list=function(title,items,tone){ return items&&items.length ? <div><div className={"text-xs font-semibold "+tone}>{title}</div><ul className="list-disc pl-5 text-sm text-slate-700 space-y-0.5">{items.map(function(x,i){ return <li key={i}>{x}</li>; })}</ul></div> : null; };
+  return (
+    <div className="rounded-xl bg-slate-50 border border-slate-100 px-3 py-2 space-y-2">
+      <button onClick={()=>setOpen(!open)} aria-expanded={open} className="w-full flex items-start gap-2 text-left">
+        <span className={"shrink-0 px-2 py-0.5 rounded-full text-xs font-bold tabular-nums "+scoreTone(rec.score)}>{rec.score}/10</span>
+        <span className="text-sm text-slate-700 flex-1">{c.summary}</span>
+        <span className="text-xs text-indigo-600 shrink-0">{open?"Hide":"Coaching"}</span>
+      </button>
+      {open && <div className="space-y-2 game-fade">
+        {list("What went well",c.good,"text-emerald-700")}
+        {list("What to fix",c.fix,"text-rose-700")}
+        {c.missed_step && <div><div className="text-xs font-semibold text-amber-700">Playbook step missed</div><div className="text-sm text-slate-700">{c.missed_step}</div></div>}
+        {c.say_next_time && <div><div className="text-xs font-semibold text-indigo-700">Say this next time</div><div className="text-sm text-slate-800 font-medium">“{String(c.say_next_time).replace(/^["“]|["”]$/g,"")}”</div></div>}
+        {c.next_action && <div><div className="text-xs font-semibold text-slate-500">Next step with this lead</div><div className="text-sm text-slate-700">{c.next_action}</div></div>}
+        {rec.hasText && <button onClick={loadText} className="text-xs text-indigo-600">{text===null?"Show what was said":"Hide what was said"}</button>}
+        {text!==null && <div className="text-xs text-slate-600 whitespace-pre-wrap max-h-60 overflow-y-auto bg-white rounded-lg border border-slate-100 p-2">{text}</div>}
+        <div className="text-[11px] text-slate-400">Written by AI from an automatic transcript, so it can mishear. It can't judge tone of voice.</div>
+      </div>}
+    </div>);
+}
+
+function CallLogs({me,isAdmin,names,leads,notify}){
+  const today=todayISO();
+  const [day,setDay]=useState(today);
+  const [who,setWho]=useState("__all");
+  const [show,setShow]=useState("all");
+  const [q,setQ]=useState("");
+  const [recs,setRecs]=useState({day:"", items:[], last:null, coaching:false, err:"", loading:true});
+  const [playing,setPlaying]=useState("");
+  const [busy,setBusy]=useState(false);
+  const [tick,setTick]=useState(0);
+  // 30 days up to today, or up to an older day that was picked.
+  const end=day<shiftIso(today,-29)?shiftIso(day,3):today, start=shiftIso(end,-29);
+  const ev=useCallEvents(start,end);
+  const mineOnly=isAdmin?(who==="__all"?"":who):me;
+  const mine=function(n){ return !mineOnly || String(n||"").toLowerCase()===String(mineOnly).toLowerCase(); };
+  const byDay=useMemo(function(){ const o={}; Object.keys(ev.days||{}).forEach(function(d){ o[d]=correctedCalls(ev.days[d]).sort(function(a,b){ return b.t-a.t; }); }); return o; },[ev.days]);
+  const leadOf=useMemo(function(){ const m={}; (leads||[]).forEach(function(l){ m[String(l.ID)]=l; }); return m; },[leads]);
+  useEffect(function(){
+    let dead=false;
+    setPlaying("");
+    setRecs(function(r){ return Object.assign({},r,{day:day, items:r.day===day?r.items:[], err:"", loading:true}); });
+    recPost({action:"getRecordings", from:day, to:day}).then(function(r){
+      if(dead) return;
+      const old=r && /unknown action/i.test(String(r.error||""));
+      setRecs({day:day, items:(r&&r.ok&&r.items)||[], last:(r&&r.last)||null, coaching:!!(r&&r.coaching), loading:false,
+        err:r&&r.ok ? "" : old ? "Recordings switch on after the next backend update." : ((r&&r.error)||"Couldn't load recordings.")});
+    });
+    return function(){ dead=true; };
+  },[day,tick]);
+  const recByCall=useMemo(function(){ const m={}; recs.items.forEach(function(r){ if(r.match==="call" && r.callId) m[r.callId]=r; }); return m; },[recs.items]);
+  const all=(byDay[day]||[]).filter(function(c){ return mine(c.intern); });
+  const rows=all.map(function(c){ const id=String(c.id), cut=id.indexOf("~"); return {c:c, lead:cut>=0?leadOf[id.slice(cut+1)]:null, rec:recByCall[c.id]||null}; });
+  const callIds={}; rows.forEach(function(r){ callIds[r.c.id]=1; });
+  const loose=recs.items.filter(function(r){ return !(r.match==="call" && callIds[r.callId]) && (mine(r.rep) || (!r.rep && !mineOnly)); });
+  const nq=q.trim().toLowerCase();
+  const shown=rows.filter(function(r){
+    if(show==="rec" && !r.rec) return false;
+    if(show==="norec" && (r.rec || !isConnect(r.c.outcome))) return false;
+    if(show==="coach" && !(r.rec && r.rec.coaching)) return false;
+    if(!nq) return true;
+    return [r.c.intern,r.c.outcome,r.lead&&r.lead.Name,r.lead&&r.lead.Clinic,r.lead&&r.lead.Phone,r.lead&&r.lead.City].join(" ").toLowerCase().indexOf(nq)>=0;
+  });
+  const talked=rows.filter(function(r){ return isConnect(r.c.outcome); });
+  const scored=rows.filter(function(r){ return r.rec && r.rec.score!==null && r.rec.coaching; });
+  const avg=scored.length ? (scored.reduce(function(a,r){ return a+r.rec.score; },0)/scored.length).toFixed(1) : "–";
+  const nRec=rows.filter(function(r){ return r.rec; }).length, nMiss=talked.filter(function(r){ return !r.rec; }).length;
+  const strip=[]; for(let i=29;i>=0;i--){ const d=shiftIso(end,-i), n=(byDay[d]||[]).filter(function(c){ return mine(c.intern); }).length; if(n||d===day||d===today) strip.push([d,n]); }
+  const stripEl=useRef(null);
+  useEffect(function(){ if(stripEl.current) stripEl.current.scrollLeft=stripEl.current.scrollWidth; },[strip.length]);
+  async function scan(){
+    setBusy(true);
+    const r=await recPost({action:"scanRecordings"});
+    setBusy(false);
+    if(r&&r.ok){ notify("Scan done: "+r.added+" new, "+r.matched+" matched to calls"); setTick(function(t){ return t+1; }); }
+    else notify("⚠ "+(/unknown action/i.test(String((r&&r.error)||"")) ? "The backend update isn't deployed yet." : ((r&&r.error)||"Scan failed")));
+  }
+  const kpi=function(big,label){ return <div className="rounded-2xl bg-white border border-slate-200 px-3 py-2.5"><div className="text-xl font-extrabold tabular-nums text-slate-900">{big}</div><div className="text-[11px] text-slate-500">{label}</div></div>; };
+  const chip=function(id,label){ return <button key={id} onClick={()=>setShow(id)} aria-pressed={show===id} className={"px-3 py-1 rounded-full text-xs whitespace-nowrap "+(show===id?"bg-slate-900 text-white":"bg-slate-100 text-slate-600")}>{label}</button>; };
+  return (
+    <div className="space-y-3">
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div>
+            <div className="font-semibold text-lg">🎧 Call logs</div>
+            <div className="text-xs text-slate-500">{recs.last ? "Recordings last scanned "+dayTitle(istDayOf(recs.last.at)).toLowerCase()+" at "+recTime(recs.last.at)+". Next scan tonight, 10–11 PM." : "Upload recordings to the Drive folder. They're matched every night, 10–11 PM."}</div>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            {isAdmin && <select value={who} onChange={e=>setWho(e.target.value)} aria-label="Team member" className="border rounded-xl px-3 py-2 text-sm"><option value="__all">👥 Everyone</option>{(names||[]).map(function(n){ return <option key={n} value={n}>{n}</option>; })}</select>}
+            {isAdmin && <button onClick={scan} disabled={busy} className="px-3 py-2 rounded-xl bg-slate-100 text-sm disabled:opacity-50">{busy?"Scanning…":"Scan now"}</button>}
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <button onClick={()=>setDay(shiftIso(day,-1))} aria-label="Previous day" className="w-9 h-9 shrink-0 rounded-full bg-slate-100">‹</button>
+          <div ref={stripEl} className="flex gap-1.5 overflow-x-auto no-scrollbar flex-1">
+            {strip.map(function(x){ return <button key={x[0]} onClick={()=>setDay(x[0])} aria-pressed={x[0]===day} className={"px-3 py-1.5 rounded-xl text-xs whitespace-nowrap border "+(x[0]===day?"bg-indigo-600 text-white border-indigo-600":"bg-white text-slate-600 border-slate-200")}><b>{dayTitle(x[0])}</b><span className="block tabular-nums opacity-80">{x[1]} call{x[1]===1?"":"s"}</span></button>; })}
+          </div>
+          <button onClick={()=>setDay(shiftIso(day,1))} disabled={day>=today} aria-label="Next day" className="w-9 h-9 shrink-0 rounded-full bg-slate-100 disabled:opacity-40">›</button>
+          <input type="date" value={day} max={today} onChange={e=>{ if(e.target.value) setDay(e.target.value); }} aria-label="Pick a day" className="border rounded-xl px-2 py-1.5 text-xs shrink-0 hidden sm:block"/>
+        </div>
+      </div>
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">{kpi(rows.length,"calls")}{kpi(talked.length,"picked up")}{kpi(rows.filter(function(r){ return /meeting booked/i.test(r.c.outcome); }).length,"meetings booked")}{kpi(nRec,"recordings")}{kpi(avg,"average coaching score")}</div>
+      {recs.err && <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-sm text-amber-800">{recs.err}</div>}
+      <div className="bg-white rounded-2xl border border-slate-200">
+        <div className="p-3 flex items-center gap-2 flex-wrap border-b border-slate-100">
+          {chip("all","All")}{chip("rec","With recording ("+nRec+")")}{chip("norec","Recording missing ("+nMiss+")")}{chip("coach","Coached ("+scored.length+")")}
+          <input value={q} onChange={e=>setQ(e.target.value)} placeholder="Search name, phone or outcome" className="border rounded-xl px-3 py-1.5 text-sm flex-1 min-w-[180px]"/>
+        </div>
+        {ev.loading && !rows.length ? <div className="p-8 text-center text-sm text-slate-400">Loading calls…</div>
+          : !ev.ok && !rows.length ? <div className="p-8 text-center text-sm text-red-600">Couldn't load the call log. Refresh to try again.</div>
+          : !shown.length ? <div className="p-8 text-center text-sm text-slate-400">{rows.length?"No calls match this filter.":"No calls on this day."}</div>
+          : <div className="divide-y divide-slate-100">{shown.map(function(r){ const l=r.lead; return (
+            <div key={r.c.id||r.c.t} className="p-3 sm:px-4 space-y-2">
+              <div className="flex items-start gap-3 flex-wrap">
+                <div className="w-20 shrink-0 whitespace-nowrap text-sm font-semibold tabular-nums text-slate-700">{recTime(r.c.t)}</div>
+                <div className="flex-1 min-w-[160px]">
+                  <div className="text-sm font-medium text-slate-900">{l?(l.Clinic||l.Name||"(unnamed)"):"Lead no longer in the list"}</div>
+                  <div className="text-xs text-slate-500">{[isAdmin?r.c.intern:"", l&&l.Name!==l.Clinic?l.Name:"", l&&l.Phone, l&&l.City].filter(Boolean).join(" · ")}</div>
+                </div>
+                <span className={"px-2 py-0.5 rounded-full text-xs font-medium "+(/meeting booked|landed/i.test(r.c.outcome)?"bg-emerald-100 text-emerald-800":isConnect(r.c.outcome)?"bg-indigo-50 text-indigo-700":"bg-slate-100 text-slate-500")}>{r.c.outcome}</span>
+                {r.rec ? <RecPlayer key={r.rec.id} rec={r.rec} playing={playing} setPlaying={setPlaying}/>
+                  : isConnect(r.c.outcome) && !recs.loading && !recs.err ? <span className="text-xs text-slate-400 py-1">No recording yet</span> : null}
+              </div>
+              {r.rec && <div className="sm:pl-[92px]"><RecCoaching rec={r.rec} coachingOn={recs.coaching}/></div>}
+            </div>); })}</div>}
+      </div>
+      {loose.length>0 && <div className="bg-white rounded-2xl border border-amber-200 p-4 space-y-3">
+        <div><div className="font-semibold text-sm">Recordings without a saved call ({loose.length})</div><div className="text-xs text-slate-500">No result was saved around the time of these recordings, or the number isn't in the CRM.</div></div>
+        {loose.map(function(r){ return (
+          <div key={r.id} className="space-y-2">
+            <div className="flex items-center gap-3 flex-wrap"><div className="flex-1 min-w-[180px]"><div className="text-sm font-medium break-all">{r.lead||r.name}</div><div className="text-xs text-slate-500">{[r.at?recTime(r.at):"", r.rep, r.phone, r.match==="none"?"number not in the CRM":""].filter(Boolean).join(" · ")}</div></div>
+              <RecPlayer rec={r} playing={playing} setPlaying={setPlaying}/></div>
+            <RecCoaching rec={r} coachingOn={recs.coaching}/>
+          </div>); })}
+      </div>}
+    </div>);
+}
+
+// On a lead's card: every recorded call with this lead, newest first.
+function LeadRecordings({leadId}){
+  const [st,setSt]=useState(null);
+  const [playing,setPlaying]=useState("");
+  useEffect(function(){ setSt(null); setPlaying(""); },[leadId]);
+  async function load(){
+    setSt({loading:true});
+    const r=await recPost({action:"getRecordings", leadId:leadId});
+    setSt({items:((r&&r.items)||[]).sort(function(a,b){ return b.at-a.at; }), coaching:!!(r&&r.coaching), err:r&&r.ok?"":/unknown action/i.test(String((r&&r.error)||""))?"Recordings switch on after the next backend update.":((r&&r.error)||"Couldn't load recordings.")});
   }
   return (
-    <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2">
-      <div className="font-semibold">🎧 Call recordings & AI coaching</div>
-      <div className="text-[11px] text-slate-400">Sync pulls recordings from your Drive folder (incl. each intern's name/date subfolders) onto matching leads by phone number. Coach transcribes + scores today's calls with AI.</div>
-      <div className="flex flex-wrap gap-2 pt-1">
-        <button onClick={sync} disabled={!!busy} className="px-3 py-1.5 rounded-lg bg-slate-100 text-sm disabled:opacity-40">{busy==="sync"?"Syncing…":"🔗 Sync recordings"}</button>
-        <button onClick={coach} disabled={!!busy} className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-sm disabled:opacity-40">{busy==="coach"?"Coaching…":"🎯 Coach today's calls"}</button>
-      </div>
-      {msg && <div className="text-sm text-slate-600">{msg}</div>}
-    </div>
-  );
+    <div className="bg-slate-50 rounded-xl p-3 space-y-2">
+      <div className="flex items-center justify-between"><div className="text-xs font-semibold text-slate-400">Call recordings</div>
+        {(!st || st.err) && <button onClick={load} className="text-sm text-indigo-600">🎧 {st?"Try again":"Show recordings and coaching"}</button>}</div>
+      {st && st.loading && <div className="text-sm text-slate-400">Loading…</div>}
+      {st && st.err && <div className="text-sm text-red-600">{st.err}</div>}
+      {st && st.items && !st.err && !st.items.length && <div className="text-sm text-slate-400">No recordings you can hear for this lead.</div>}
+      {st && st.items && st.items.map(function(r){ return (
+        <div key={r.id} className="space-y-1.5"><div className="flex items-center justify-between gap-2 flex-wrap"><span className="text-sm text-slate-600">{r.at?new Date(r.at).toLocaleDateString([],{day:"numeric",month:"short"})+", "+recTime(r.at):r.day}{r.rep?" · "+r.rep:""}</span><RecPlayer rec={r} playing={playing} setPlaying={setPlaying}/></div><RecCoaching rec={r} coachingOn={st.coaching}/></div>); })}
+    </div>);
 }
 
 /* ============ CLOSING PIPELINE (meetings / follow-ups) ============ */
@@ -3512,7 +3701,7 @@ function AdminView({leads,interns,stats,sessions,devices,refresh,notify}){
     );
   }
 
-  const tabs=[["dashboard","📊 Dashboard"],["analytics","📈 Analytics"],["leads","📇 Leads"],["pipeline","✅ Pipeline"],["team","👥 Team"],["archive","🗄 Archive"],["bin","🗑 Bin"]];
+  const tabs=[["dashboard","📊 Dashboard"],["analytics","📈 Analytics"],["calls","🎧 Call logs"],["leads","📇 Leads"],["pipeline","✅ Pipeline"],["team","👥 Team"],["archive","🗄 Archive"],["bin","🗑 Bin"]];
   return (
     <div className="p-4 max-w-6xl mx-auto space-y-4">
       <div className="flex gap-1 bg-white/80 border border-slate-200 shadow-sm rounded-full p-1 w-max max-w-full overflow-x-auto no-scrollbar">
@@ -3551,6 +3740,7 @@ function AdminView({leads,interns,stats,sessions,devices,refresh,notify}){
       {section==="archive" && <ArchiveSection leads={leads} refresh={refresh} notify={notify}/>}
       {section==="bin" && <ArchivePanel kind="bin" refresh={refresh} notify={notify}/>}
       {section==="analytics" && <Analytics isAdmin={true} names={internNames}/>}
+      {section==="calls" && <CallLogs isAdmin={true} names={internNames} leads={leads} notify={notify}/>}
 
       {section==="leads" && <React.Fragment>
       <div className="bg-white rounded-2xl border border-slate-200 p-3 flex flex-wrap items-center gap-2">
@@ -5005,24 +5195,25 @@ function InternView({user,leads,stats,refresh,notify,actor}){
           <button onClick={()=>setMode("board")} className={"px-3 py-1 rounded-full text-sm whitespace-nowrap "+(mode==="board"?"bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md font-semibold":"text-slate-600")}>🧭 Board</button>
           <button onClick={()=>setMode("list")} className={"px-3 py-1 rounded-full text-sm whitespace-nowrap "+(mode==="list"?"bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md font-semibold":"text-slate-600")}>List</button>
           <button onClick={()=>setMode("phone")} className={"px-3 py-1 rounded-full text-sm whitespace-nowrap "+(mode==="phone"?"bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md font-semibold":"text-slate-600")}>📱 Phone</button>
+          <button onClick={()=>setMode("calls")} className={"px-3 py-1 rounded-full text-sm whitespace-nowrap "+(mode==="calls"?"bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md font-semibold":"text-slate-600")}>🎧 Calls</button>
           <button onClick={()=>setMode("stats")} className={"px-3 py-1 rounded-full text-sm whitespace-nowrap "+(mode==="stats"?"bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md font-semibold":"text-slate-600")}>📈 Stats</button>
         </div>
       </div>
       <QuickSchedule leads={mine} user={user} refresh={refresh} notify={notify}/>
       <InternUpload user={user} refresh={refresh} notify={notify}/>
-      {mode!=="stats" && categories.length>0 &&
+      {mode!=="stats" && mode!=="calls" && categories.length>0 &&
         <div className="flex items-center gap-1.5 flex-wrap bg-white rounded-xl border border-slate-200 px-3 py-2">
           <span className="text-xs text-slate-400 mr-1">📁 Niche:</span>
           <button onClick={()=>setCat("All")} className={"px-2.5 py-1 rounded-full text-xs "+(cat==="All"?"bg-slate-900 text-white":"bg-slate-100 text-slate-600")}>All ({mine.length})</button>
           {categories.map(function(c){ return <button key={c[0]} onClick={()=>setCat(c[0])} className={"px-2.5 py-1 rounded-full text-xs "+(cat===c[0]?"bg-purple-600 text-white":"bg-purple-50 text-purple-700 border border-purple-200")}>{c[0]} ({c[1]})</button>; })}
         </div>}
-      {mode!=="stats" && cities.length>0 &&
+      {mode!=="stats" && mode!=="calls" && cities.length>0 &&
         <div className="flex items-center gap-1.5 flex-wrap bg-white rounded-xl border border-slate-200 px-3 py-2">
           <span className="text-xs text-slate-400 mr-1">📍 City:</span>
           <button onClick={()=>setCity("All")} className={"px-2.5 py-1 rounded-full text-xs "+(city==="All"?"bg-slate-900 text-white":"bg-slate-100 text-slate-600")}>All</button>
           {cities.map(function(c){ return <button key={c[0]} onClick={()=>setCity(c[0])} className={"px-2.5 py-1 rounded-full text-xs "+(city===c[0]?"bg-blue-600 text-white":"bg-blue-50 text-blue-700 border border-blue-200")}>{c[0]} ({c[1]})</button>; })}
         </div>}
-      {mode!=="stats" && mine.some(function(l){ return gradeOf(l); }) &&
+      {mode!=="stats" && mode!=="calls" && mine.some(function(l){ return gradeOf(l); }) &&
         <div className="flex items-center gap-1.5 flex-wrap bg-white rounded-xl border border-slate-200 px-3 py-2">
           <span className="text-xs text-slate-400 mr-1">Grade:</span>
           {GRADES.map(function(g){
@@ -5044,9 +5235,11 @@ function InternView({user,leads,stats,refresh,notify,actor}){
         <button onClick={()=>toggleChip("Call Back")} className="w-full flex items-center justify-between gap-2 rounded-2xl px-4 py-2.5 bg-violet-50 border border-violet-200 text-sm text-violet-800 hover:bg-violet-100">
           <span>📞 <b>{cbList.length}</b> callback{cbList.length>1?"s":""} waiting{cbDue?(" · "+cbDue+" due now"):""}</span><span className="font-semibold">Open callbacks →</span>
         </button>}
-      {mode!=="close" && mode!=="board" && mode!=="stats" && <InternFilters mine={mineCat} sel={sel} toggleChip={toggleChip} fday={fday} setFday={setFday} sortBy={sortBy} setSortBy={setSortBy}/>}
+      {mode!=="close" && mode!=="board" && mode!=="stats" && mode!=="calls" && <InternFilters mine={mineCat} sel={sel} toggleChip={toggleChip} fday={fday} setFday={setFday} sortBy={sortBy} setSortBy={setSortBy}/>}
       {mode==="stats"
         ? <Analytics me={user} names={(_gameTeam||[]).filter(function(i){ return i && i.name && !i.muted; }).map(function(i){ return i.name; })}/>
+        : mode==="calls"
+        ? <CallLogs me={user} isAdmin={false} leads={leads} notify={notify}/>
         : mode==="board"
         ? <PipelineBoard leads={mine} refresh={refresh} notify={notify}/>
         : mode==="list"
@@ -5431,11 +5624,7 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
           </div>
         </div>}
 
-      {lead.Recording &&
-        <div className="bg-slate-50 rounded-xl p-3 space-y-1">
-          <div className="text-xs font-semibold text-slate-400">Call recordings</div>
-          {String(lead.Recording).split("\n").filter(Boolean).map((u,i)=><a key={i} href={u} target="_blank" className="block text-sm text-indigo-600">▶ Recording {i+1}</a>)}
-        </div>}
+      {lead.Recording && <LeadRecordings leadId={String(lead.ID)}/>}
 
       {notesHistory &&
         <div className="bg-slate-50 rounded-xl p-3 max-h-40 overflow-y-auto no-scrollbar">

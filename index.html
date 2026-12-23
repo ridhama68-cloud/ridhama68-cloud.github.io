@@ -109,7 +109,7 @@ const IDLE_MS = 120000;   // 2 minutes
 // Time of this browser's last real write (from the Worker's clock when available).
 // Sent with reads so a cached copy older than our own write is never served back to us.
 let _lastWriteAt=0;
-const NO_SYNC_ACTIONS={sessionPing:1,sessionStart:1,sessionEnd:1,deviceCheck:1,deviceStatus:1,adminAuth:1,reconcile:1,markNoRecording:1,getRecordings:1,playRecording:1,getTranscript:1,scanRecordings:1};
+const NO_SYNC_ACTIONS={sessionPing:1,sessionStart:1,sessionEnd:1,deviceCheck:1,deviceStatus:1,adminAuth:1,reconcile:1,markNoRecording:1,getRecordings:1,playRecording:1,getTranscript:1,scanRecordings:1,setCoachKey:1};
 async function apiGet(action, extraQuery){
   const since=(_lastWriteAt && /^(list|bootstrap|getStats|getSessions|getDevices|getDailyCalls)$/.test(action)) ? ("&since="+_lastWriteAt) : "";
   const q = "?action=" + action + (extraQuery||"") + since;
@@ -3252,6 +3252,30 @@ function RecCoaching({rec,coachingOn}){
     </div>);
 }
 
+// Admin only, shown until a key is saved. The key goes straight to the backend and is never shown again.
+function CoachKeyCard({notify,onSaved}){
+  const [key,setKey]=useState("");
+  const [busy,setBusy]=useState(false);
+  const [err,setErr]=useState("");
+  async function save(){
+    setBusy(true); setErr("");
+    const r=await recPost({action:"setCoachKey", key:key.trim()});
+    setBusy(false);
+    if(r&&r.ok){ setKey(""); notify("Coaching is on"+(r.waiting?": "+r.waiting+" calls are being coached now":"")); onSaved(); }
+    else setErr(/unknown action/i.test(String((r&&r.error)||""))?"The backend update isn't deployed yet.":((r&&r.error)||"Couldn't save. Try again."));
+  }
+  return (
+    <div className="bg-white rounded-2xl border border-indigo-200 p-4 space-y-2">
+      <div className="font-semibold text-sm">✨ Turn on coaching</div>
+      <div className="text-sm text-slate-600">1. Open <a href="https://console.groq.com/keys" target="_blank" rel="noopener" className="text-indigo-600 underline">console.groq.com/keys</a>, sign in and press "Create API Key" (free). 2. Copy the key and paste it here.</div>
+      <div className="flex gap-2 flex-wrap">
+        <input type="password" autoComplete="off" value={key} onChange={e=>setKey(e.target.value)} placeholder="gsk_…" aria-label="Groq key" className="border rounded-xl px-3 py-2 text-sm flex-1 min-w-[200px]"/>
+        <button onClick={save} disabled={busy||!key.trim()} className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold disabled:opacity-50">{busy?"Checking…":"Save"}</button>
+      </div>
+      {err && <div className="text-sm text-red-600">{err}</div>}
+    </div>);
+}
+
 function CallLogs({me,isAdmin,names,leads,notify}){
   const today=todayISO();
   const [day,setDay]=useState(today);
@@ -3332,6 +3356,7 @@ function CallLogs({me,isAdmin,names,leads,notify}){
           <input type="date" value={day} max={today} onChange={e=>{ if(e.target.value) setDay(e.target.value); }} aria-label="Pick a day" className="border rounded-xl px-2 py-1.5 text-xs shrink-0 hidden sm:block"/>
         </div>
       </div>
+      {isAdmin && !recs.loading && !recs.err && !recs.coaching && <CoachKeyCard notify={notify} onSaved={()=>setTick(function(t){ return t+1; })}/>}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">{kpi(rows.length,"calls")}{kpi(talked.length,"picked up")}{kpi(rows.filter(function(r){ return /meeting booked/i.test(r.c.outcome); }).length,"meetings booked")}{kpi(nRec,"recordings")}{kpi(avg,"average coaching score")}</div>
       {recs.err && <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-sm text-amber-800">{recs.err}</div>}
       <div className="bg-white rounded-2xl border border-slate-200">

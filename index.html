@@ -4482,9 +4482,18 @@ function LeadCardWindow({ids,startId,onClose,refresh,notify}){
     </div>, document.body);
 }
 
+// Holds the open/closed state itself, so opening a lead doesn't redraw the whole table.
+function LeadCardHost({openRef,refresh,notify}){
+  const [opened,setOpened]=useState(null);   // {id, ids}
+  openRef.current=function(id,ids){ setOpened({id:id, ids:ids}); };
+  return opened ? <LeadCardWindow ids={opened.ids} startId={opened.id} onClose={()=>setOpened(null)} refresh={refresh} notify={notify}/> : null;
+}
+
 function AdminLeadTable({leads,byStatus,internNames,refresh,notify}){
   const [edit,setEdit]=useState(null);
-  const [opened,setOpened]=useState(null);   // {id, ids}: the lead card window
+  const openCard=useRef(null);
+  // Draw rows in batches: laying out 1,800 at once made every tick and click lag. Ticking and "Give leads" still cover the whole list.
+  const [limit,setLimit]=useState(150);
   async function assignOne(lead,who){ await apiPost({action:"bulkField", rows:[lead._row], field:"Assigned To", value:who}); notify("Assigned to "+who); refreshLight(); }
   const [sel,setSel]=useState({});
   const [delBusy,setDelBusy]=useState(false);
@@ -4546,7 +4555,7 @@ function AdminLeadTable({leads,byStatus,internNames,refresh,notify}){
   return (
     <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
       {edit && <EditLead lead={edit} onClose={()=>setEdit(null)} refresh={refresh} notify={notify}/>}
-      {opened && <LeadCardWindow ids={opened.ids} startId={opened.id} onClose={()=>setOpened(null)} refresh={refresh} notify={notify}/>}
+      <LeadCardHost openRef={openCard} refresh={refresh} notify={notify}/>
       <div className="px-4 py-2 text-sm text-slate-500 border-b">{leads.length} leads</div>
       <div className="px-4 py-3 bg-indigo-50 border-b border-indigo-100 flex flex-wrap items-center gap-2 text-sm">
         <b>Give leads to</b>
@@ -4564,7 +4573,7 @@ function AdminLeadTable({leads,byStatus,internNames,refresh,notify}){
         <button disabled={delBusy} onClick={pickFirst} className="px-3 py-1 rounded-lg bg-white border border-indigo-200 text-indigo-700">Tick them</button>
         <span className="text-xs text-slate-500">or tick leads yourself below (hold Shift to tick a whole block)</span>
       </div>
-      {selIds.length>0 && !edit && !opened && ReactDOM.createPortal(
+      {selIds.length>0 && !edit && ReactDOM.createPortal(
         <div className="fixed bottom-20 inset-x-2 mx-auto z-40 w-fit px-4 py-2 rounded-2xl shadow-xl bg-amber-50 border border-amber-200 flex flex-wrap items-center gap-3 text-sm">
           <b>{selIds.length} selected</b>
           <button disabled={delBusy} onClick={giveSelected} className="px-3 py-1 rounded-lg bg-indigo-600 text-white disabled:opacity-50">{delBusy?"Working…":("Give "+selIds.length+" to "+(giveTo||"…"))}</button>
@@ -4579,11 +4588,11 @@ function AdminLeadTable({leads,byStatus,internNames,refresh,notify}){
             <th className="px-3 py-2">Grade</th><th className="px-3 py-2">Web</th><th className="px-3 py-2">Rev</th><th className="px-3 py-2">★</th><th className="px-3 py-2">Status</th>
             <th className="px-3 py-2">Assigned</th><th className="px-3 py-2"></th></tr></thead>
           <tbody>
-            {leads.map((l,i)=>(
+            {leads.slice(0,limit).map((l,i)=>(
               <tr key={l.ID||i} className={"border-t border-slate-100 "+(sel[l.ID]?"bg-indigo-50":"")}>
                 <td className="px-3 py-2"><input type="checkbox" checked={!!sel[l.ID]} onChange={e=>toggle(l.ID,e.nativeEvent.shiftKey)}/></td>
                 <td className="px-3 py-2 text-slate-400">{i+1}</td>
-                <td className="px-3 py-2 font-medium"><button onClick={()=>setOpened({id:l.ID, ids:ids})} title="Open: WhatsApp, email, book a meeting" className="text-left hover:text-indigo-700 hover:underline">{l.Clinic||l.Name||"Open lead"}</button>{l.Clinic&&l.Name?<div className="text-xs text-slate-400">{l.Name}</div>:null}</td>
+                <td className="px-3 py-2 font-medium"><button onClick={()=>openCard.current(l.ID, ids)} title="Open: WhatsApp, email, book a meeting" className="text-left hover:text-indigo-700 hover:underline">{l.Clinic||l.Name||"Open lead"}</button>{l.Clinic&&l.Name?<div className="text-xs text-slate-400">{l.Name}</div>:null}</td>
                 <td className="px-3 py-2">{l.City}</td>
                 <td className="px-3 py-2"><GradeBadge lead={l}/></td>
                 <td className="px-3 py-2 whitespace-nowrap"><WebsiteBadge lead={l}/> <MapsLink lead={l}/></td>
@@ -4596,7 +4605,7 @@ function AdminLeadTable({leads,byStatus,internNames,refresh,notify}){
                     {internNames.map(n=><option key={n}>{n}</option>)}</select>
                 </td>
                 <td className="px-3 py-2 whitespace-nowrap">
-                  <button onClick={()=>setOpened({id:l.ID, ids:ids})} className="px-2.5 py-0.5 rounded bg-indigo-600 text-white text-xs font-semibold mr-2">Open</button>
+                  <button onClick={()=>openCard.current(l.ID, ids)} className="px-2.5 py-0.5 rounded bg-indigo-600 text-white text-xs font-semibold mr-2">Open</button>
                   <button onClick={()=>setEdit(l)} className="text-slate-400 hover:text-indigo-600 mr-2">✎</button>
                   <button disabled={delBusy} onClick={()=>del(l)} title="Delete this lead" className="text-red-500 hover:text-red-700 text-xs border border-red-200 rounded px-1.5 py-0.5 disabled:opacity-40">Delete</button>
                 </td>
@@ -4605,6 +4614,12 @@ function AdminLeadTable({leads,byStatus,internNames,refresh,notify}){
           </tbody>
         </table>
       </div>
+      {leads.length>limit &&
+        <div className="flex flex-wrap items-center justify-center gap-3 py-3 border-t border-slate-100 text-sm">
+          <span className="text-slate-500">Showing {limit} of {leads.length}</span>
+          <button onClick={()=>setLimit(limit+150)} className="px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 font-medium">Show {Math.min(150,leads.length-limit)} more</button>
+          <button onClick={()=>setLimit(leads.length)} className="text-slate-500 underline">Show all</button>
+        </div>}
     </div>
   );
 }

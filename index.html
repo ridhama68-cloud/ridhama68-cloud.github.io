@@ -5703,6 +5703,27 @@ function PhoneCard({l}){
 }
 
 /* ================== CALL CARD ================== */
+// What this lead was last saved as, so a call with no note still shows its result.
+function dayLabel(v){
+  const m=/^(\d{4})-(\d{2})-(\d{2})/.exec(String(v||"")); if(!m) return "";
+  const d=new Date(+m[1],m[2]-1,+m[3]), t=new Date(); t.setHours(0,0,0,0);
+  const ago=Math.round((t-d)/864e5);
+  const day=d.toLocaleDateString("en-IN",Object.assign({day:"numeric",month:"short"}, d.getFullYear()===t.getFullYear()?{}:{year:"numeric"}));
+  return day+(ago===0?" (today)":ago===1?" (yesterday)":ago>1?" ("+ago+" days ago)":"");
+}
+function LastOutcome({lead}){
+  const s=statusOf(lead).trim()||"New", isNew=/^new$/i.test(s);
+  const worked=dayLabel(lead["Last Follow-up Date"]);
+  const follow=/schedule follow-up/i.test(s) ? leadDateTime(lead["Followup Date"],lead["Followup Time"]) : null;
+  return (
+    <div data-outcome={s} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl bg-white border border-slate-200 px-3 py-2 text-sm">
+      <span className="text-slate-500">{isNew?"Status":"Last outcome"}</span>
+      <span className="font-semibold"><StatusBadge status={s}/></span>
+      <span className="text-slate-500">{isNew?(worked?"last worked "+worked:"no outcome saved yet"):(worked?"last worked "+worked:"")}</span>
+      {follow && <span className="text-amber-700 font-medium">⏰ follow up {cbWhen(follow)}</span>}
+    </div>
+  );
+}
 function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify}){
   const [outcome,setOutcome]=useState("");
   const [note,setNote]=useState("");
@@ -5829,6 +5850,7 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
           return <div className={"inline-flex items-center gap-1.5 mt-1.5 px-2.5 py-1 rounded-full text-xs font-semibold "+(due?"bg-red-100 text-red-700":"bg-violet-100 text-violet-700")}>📞 Call back · {cbWhen(at)}{due?" · due now":""}</div>; })()}
         </div>
       </div>
+      <LastOutcome lead={lead}/>
       </div>
       <div className="grid grid-cols-2 gap-2">
         <a href={"tel:"+telOf(lead.Phone)} className="text-center py-3 rounded-xl bg-green-600 text-white font-semibold">📞 Call</a>

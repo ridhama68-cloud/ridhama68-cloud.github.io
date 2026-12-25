@@ -3617,6 +3617,36 @@ function DailyActivity({leads,internNames}){
   );
 }
 
+/* Status filter: a dropdown of tick boxes. picked=[] means every status. */
+function leadStatus(l){ return String(l.Status||"").trim()||"New"; }
+function StatusFilter({pool,picked,onChange}){
+  const [open,setOpen]=useState(false);
+  const box=useRef(null);
+  useEffect(function(){
+    if(!open) return;
+    function away(e){ if(box.current && !box.current.contains(e.target)) setOpen(false); }
+    function esc(e){ if(e.key==="Escape") setOpen(false); }
+    document.addEventListener("mousedown",away); document.addEventListener("keydown",esc);
+    return function(){ document.removeEventListener("mousedown",away); document.removeEventListener("keydown",esc); };
+  },[open]);
+  const count={}; pool.forEach(function(l){ const k=leadStatus(l).toLowerCase(); count[k]=(count[k]||0)+1; });
+  const names=["New"].concat(OUTCOMES), known=names.map(function(n){ return n.toLowerCase(); });
+  pool.forEach(function(l){ const n=leadStatus(l); if(known.indexOf(n.toLowerCase())<0){ known.push(n.toLowerCase()); names.push(n); } });   // older statuses still in the sheet
+  function flip(n){ onChange(picked.indexOf(n)>=0?picked.filter(function(x){ return x!==n; }):picked.concat([n])); }
+  const label=!picked.length?"All statuses":picked.length<=2?picked.join(" + "):picked.length+" statuses";
+  return (
+    <div ref={box} className="relative">
+      <button onClick={()=>setOpen(!open)} aria-expanded={open} className={"px-3 py-1.5 rounded-lg text-sm border "+(picked.length?"bg-indigo-600 text-white border-indigo-600":"bg-white text-slate-700 border-slate-300")}>{label} ▾</button>
+      {open && <div className="absolute left-0 top-full mt-1 z-30 w-64 max-h-80 overflow-y-auto bg-white border border-slate-200 rounded-xl shadow-xl p-1 text-sm">
+        <button onClick={()=>{ onChange([]); setOpen(false); }} className={"w-full text-left px-3 py-2 rounded-lg hover:bg-slate-50 "+(picked.length?"text-indigo-700":"font-semibold")}>All statuses ({pool.length})</button>
+        {names.map(function(n){ const c=count[n.toLowerCase()]||0;
+          return <label key={n} className={"flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer hover:bg-slate-50 "+(c?"":"text-slate-400")}>
+            <input type="checkbox" checked={picked.indexOf(n)>=0} onChange={()=>flip(n)}/><span className="flex-1">{n}</span><span className="text-slate-400">{c}</span></label>; })}
+      </div>}
+    </div>
+  );
+}
+
 function AdminView({leads,interns,stats,sessions,devices,refresh,notify}){
   const [section,setSection]=useState("dashboard");    // dashboard | leads | team
   const [sortBy,setSortBy]=useState("reviews");
@@ -3630,6 +3660,7 @@ function AdminView({leads,interns,stats,sessions,devices,refresh,notify}){
   const [pendingFolder,setPendingFolder]=useState("");    // folder tag applied to the next CSV upload
   const [folderFilter,setFolderFilter]=useState("All");   // view leads by folder
   const [gradeFilter,setGradeFilter]=useState([]);        // [] = every grade; else any mix of A / B / C / none
+  const [statusPick,setStatusPick]=useState([]);          // [] = every status
   const [workAs,setWorkAs]=useState("");             // admin working inside an intern's queue
   // "Unassigned / New" = a freshly uploaded lead sitting in the pool (blank or Team), not yet given to an intern.
   const isPoolLead=(l)=>{ const a=String(l["Assigned To"]||"").trim().toLowerCase(); return a===""||a==="team"; };
@@ -3638,7 +3669,7 @@ function AdminView({leads,interns,stats,sessions,devices,refresh,notify}){
 
   // "Leads for" niche picker: "All" = the full console; a niche narrows every list/count below to that niche only.
   const scoped = useMemo(()=> folderFilter==="All" ? leads : leads.filter(l=>String(l.Folder||"").trim()===folderFilter),[leads,folderFilter]);
-  function pickNiche(v){ setFolderFilter(v); setCityFilter("All"); setAssignFilter("all"); setGradeFilter([]); }
+  function pickNiche(v){ setFolderFilter(v); setCityFilter("All"); setAssignFilter("all"); setGradeFilter([]); setStatusPick([]); }
   const cities = useMemo(()=>{
     const set={}; scoped.forEach(l=>{ const c=cityGroup(l.City); set[c]=(set[c]||0)+1; });
     return Object.keys(set).sort();
@@ -3649,7 +3680,7 @@ function AdminView({leads,interns,stats,sessions,devices,refresh,notify}){
   },[leads]);
 
   const q=search.trim().toLowerCase();
-  const shown = leads.filter(l=>{
+  const beforeStatus = leads.filter(l=>{
     if(cityFilter!=="All" && cityGroup(l.City)!==cityFilter) return false;
     if(assignFilter==="unassigned"){ if(!isPoolLead(l)) return false; }
     else if(assignFilter!=="all"){ if(String(l["Assigned To"]||"").trim().toLowerCase()!==assignFilter.toLowerCase()) return false; }
@@ -3658,6 +3689,8 @@ function AdminView({leads,interns,stats,sessions,devices,refresh,notify}){
     if(q){ const hay=((l.Name||"")+" "+(l.Clinic||"")+" "+(l.Phone||"")+" "+(l.City||"")).toLowerCase(); if(hay.indexOf(q)<0) return false; }
     return true;
   });
+  const pickLow=statusPick.map(function(x){ return x.toLowerCase(); });
+  const shown = pickLow.length ? beforeStatus.filter(function(l){ return pickLow.indexOf(leadStatus(l).toLowerCase())>=0; }) : beforeStatus;
   const sorted = useMemo(()=>sortLeads(shown,sortBy),[shown,sortBy]);
 
   async function assignAllShown(){
@@ -3679,7 +3712,7 @@ function AdminView({leads,interns,stats,sessions,devices,refresh,notify}){
     const res=await apiPost({action:"bulkImport", leads:parsed});
     setBusy(false); fileRef.current.value="";
     if(res.ok){ setImportReport({imported:res.imported, skipped:res.skipped, overlaps:res.overlaps||[], parsed});
-      setSection("leads"); setAssignFilter("unassigned");
+      setSection("leads"); setAssignFilter("unassigned"); setStatusPick([]);
       notify("Imported "+res.imported+" new · "+res.skipped+" overlaps — see 🆕 New / Unassigned below to assign"); }
     else notify("Import failed: "+res.error);
     refresh();
@@ -3859,6 +3892,13 @@ function AdminView({leads,interns,stats,sessions,devices,refresh,notify}){
           </select>
         </div>}
 
+      <div className="flex flex-wrap gap-2 items-center">
+        <span className="text-xs text-slate-400 mr-1">Status:</span>
+        <StatusFilter pool={beforeStatus} picked={statusPick} onChange={setStatusPick}/>
+        {statusPick.length>0 && <span className="text-sm text-slate-500">{shown.length} lead{shown.length===1?"":"s"}</span>}
+        {statusPick.length>0 && <button onClick={()=>setStatusPick([])} className="text-xs text-slate-500 underline">clear</button>}
+      </div>
+
       {/* Grade filter: pick one colour or combine several (e.g. green + yellow) */}
       <div className="flex flex-wrap gap-2 items-center">
         <span className="text-xs text-slate-400 mr-1">Grade:</span>
@@ -3883,7 +3923,7 @@ function AdminView({leads,interns,stats,sessions,devices,refresh,notify}){
         ))}
       </div>
 
-      <AdminLeadTable leads={sorted} internNames={internNames} refresh={refresh} notify={notify}/>
+      <AdminLeadTable leads={sorted} byStatus={statusPick.length>0} internNames={internNames} refresh={refresh} notify={notify}/>
       </React.Fragment>}
     </div>
   );
@@ -4370,7 +4410,7 @@ function sortLeads(leads,by){
   return cp;
 }
 
-function AdminLeadTable({leads,internNames,refresh,notify}){
+function AdminLeadTable({leads,byStatus,internNames,refresh,notify}){
   const [edit,setEdit]=useState(null);
   async function assignOne(lead,who){ await apiPost({action:"bulkField", rows:[lead._row], field:"Assigned To", value:who}); notify("Assigned to "+who); refreshLight(); }
   const [sel,setSel]=useState({});
@@ -4399,7 +4439,7 @@ function AdminLeadTable({leads,internNames,refresh,notify}){
   function pickFirst(){
     const n=parseInt(howMany,10);
     if(!(n>0)){ notify("Type how many leads"); return; }
-    const pick=leads.filter(l=>l.ID && (!freshOnly||isFresh(l)) && ownerOf(l)===source).slice(0,n);
+    const pick=leads.filter(l=>l.ID && (byStatus||!freshOnly||isFresh(l)) && ownerOf(l)===source).slice(0,n);
     if(source===giveTo){ notify("Those leads are already with "+giveTo); return; }
     if(!pick.length){ notify("No matching leads in this list"); return; }
     const o={}; pick.forEach(function(l){ o[l.ID]=true; }); setSel(o);
@@ -4446,7 +4486,7 @@ function AdminLeadTable({leads,internNames,refresh,notify}){
         <select value={source} onChange={e=>setTakeFrom(e.target.value)} aria-label="Whose leads to take" className="border rounded-lg px-2 py-1 bg-white">
           {ownerNames.map(o=><option key={o} value={o}>{o} ({owners[o]})</option>)}
         </select>
-        <label className="flex items-center gap-1 text-slate-600"><input type="checkbox" checked={freshOnly} onChange={e=>setFreshOnly(e.target.checked)}/> only New leads</label>
+        {!byStatus && <label className="flex items-center gap-1 text-slate-600"><input type="checkbox" checked={freshOnly} onChange={e=>setFreshOnly(e.target.checked)}/> only New leads</label>}
         <button disabled={delBusy} onClick={pickFirst} className="px-3 py-1 rounded-lg bg-white border border-indigo-200 text-indigo-700">Tick them</button>
         <span className="text-xs text-slate-500">or tick leads yourself below (hold Shift to tick a whole block)</span>
       </div>

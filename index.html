@@ -5928,6 +5928,10 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
   const [note,setNote]=useState("");
   const [saving,setSaving]=useState(false);
   const [picker,setPicker]=useState(null);
+  // Opened from a button at the top of the card: the box shows right there, not below the call history.
+  const [pickerUp,setPickerUp]=useState(false);
+  const pickerRef=useRef(null);
+  useEffect(function(){ if(picker && pickerRef.current) pickerRef.current.scrollIntoView({block:"nearest"}); },[picker,pickerUp]);
   const [dt,setDt]=useState({date:todayISO(),time:"11:00"});
   const [cb,setCb]=useState({on:false, date:todayISO(), time:nextHourTime()});   // callback time is optional
 
@@ -5984,15 +5988,15 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
       });
       return;
     }
-    setOutcome(v); if(v==="Meeting Booked") setPicker("meeting"); else if(v==="Schedule Follow-up") setPicker("followup"); else setPicker(null); }
+    setPickerUp(false); setOutcome(v); if(v==="Meeting Booked") setPicker("meeting"); else if(v==="Schedule Follow-up") setPicker("followup"); else setPicker(null); }
   // Meeting WhatsApp button: already booked -> send the confirmation; not yet -> pick the time first.
   function waMeetingClick(){
     if(booked && waMeet){ window.open(waLink(lead.Phone,waMeet),"_blank"); return; }
-    setOutcome("Meeting Booked"); setPicker("meeting");
+    setOutcome("Meeting Booked"); setPickerUp(true); setPicker("meeting");
   }
   function rescheduleMeeting(){
     const cur={date:lead["Meeting Date"]||todayISO(), time:lead["Meeting Time"]||"11:00"};
-    setDt(foreign&&lead["Meeting Date"]?convertDT(cur.date,cur.time,IST_TZ,ltz):cur); setPicker("meeting");
+    setDt(foreign&&lead["Meeting Date"]?convertDT(cur.date,cur.time,IST_TZ,ltz):cur); setPickerUp(true); setPicker("meeting");
   }
   function cancelMeeting(){
     if(!confirm("Cancel this meeting? It will be removed from the calendar.")) return;
@@ -6022,6 +6026,23 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
     window.addEventListener("keydown",onKey);
     return function(){ window.removeEventListener("keydown",onKey); };
   },[]);
+
+  const pickerBox=picker &&
+        <div ref={pickerRef} data-picker className="bg-indigo-50 rounded-xl p-3 space-y-2">
+          <div className="text-sm font-semibold">{picker==="meeting"?"Book meeting":"Schedule follow-up"}</div>
+          {picker==="meeting" && wa && <div className="text-xs text-indigo-700">On Confirm, WhatsApp opens with the meeting message and Meet link, then you move to the next lead.</div>}
+          <div className="flex gap-2">
+            <input type="date" value={dt.date} onChange={e=>setDt({...dt,date:e.target.value})} className="border rounded-lg px-2 py-1 text-sm flex-1"/>
+            <input type="time" value={dt.time} onChange={e=>setDt({...dt,time:e.target.value})} className="border rounded-lg px-2 py-1 text-sm flex-1"/>
+          </div>
+          <div className="flex gap-2">
+            <TzHint lead={lead} date={dt.date} time={dt.time}/>
+          </div>
+          <div className="flex gap-2">
+            <button onClick={confirmPicker} className="flex-1 py-2 rounded-lg bg-indigo-600 text-white text-sm">{picker==="meeting"&&wa?"Confirm & open WhatsApp":"Confirm"}</button>
+            <button onClick={()=>{setPicker(null);setOutcome("");}} className="px-3 py-2 rounded-lg bg-white border text-sm">Cancel</button>
+          </div>
+        </div>;
 
   return (
     <div className="bg-white rounded-3xl border border-slate-200 p-5 space-y-4 overflow-hidden">
@@ -6060,6 +6081,7 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
         <a href={"https://wa.me/"+wa+"?text="+waMsg} target="_blank" className="text-center py-3 rounded-xl bg-emerald-500 text-white font-semibold" title="The Client Engine plans and prices">💬 WhatsApp: details</a>
         <button onClick={waMeetingClick} className="py-3 rounded-xl bg-emerald-700 text-white font-semibold" title={booked&&waMeet?"Sends the meeting confirmation with the Google Meet link":"Pick the meeting time; WhatsApp opens when you confirm"}>📅 WhatsApp: meeting</button>
       </div>
+      {pickerUp && pickerBox}
       <div className="text-center">
         <a href={"tel:"+telOf(lead.Phone)} className="text-3xl font-black tracking-wider bg-gradient-to-r from-indigo-600 to-fuchsia-600 bg-clip-text text-transparent">{lead.Phone||"— no number"}</a>
         {lead.Email && <div className="text-xs text-slate-400 mt-0.5">{lead.Email}</div>}
@@ -6105,22 +6127,7 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
         <textarea ref={noteRef} value={note} onChange={e=>setNote(e.target.value)} rows={2} placeholder="Add a note (appended, never overwrites)…" className="w-full border rounded-xl px-3 py-2 text-sm"/>
       </div>
 
-      {picker &&
-        <div className="bg-indigo-50 rounded-xl p-3 space-y-2">
-          <div className="text-sm font-semibold">{picker==="meeting"?"Book meeting":"Schedule follow-up"}</div>
-          {picker==="meeting" && wa && <div className="text-xs text-indigo-700">On Confirm, WhatsApp opens with the meeting message and Meet link, then you move to the next lead.</div>}
-          <div className="flex gap-2">
-            <input type="date" value={dt.date} onChange={e=>setDt({...dt,date:e.target.value})} className="border rounded-lg px-2 py-1 text-sm flex-1"/>
-            <input type="time" value={dt.time} onChange={e=>setDt({...dt,time:e.target.value})} className="border rounded-lg px-2 py-1 text-sm flex-1"/>
-          </div>
-          <div className="flex gap-2">
-            <TzHint lead={lead} date={dt.date} time={dt.time}/>
-          </div>
-          <div className="flex gap-2">
-            <button onClick={confirmPicker} className="flex-1 py-2 rounded-lg bg-indigo-600 text-white text-sm">{picker==="meeting"&&wa?"Confirm & open WhatsApp":"Confirm"}</button>
-            <button onClick={()=>{setPicker(null);setOutcome("");}} className="px-3 py-2 rounded-lg bg-white border text-sm">Cancel</button>
-          </div>
-        </div>}
+      {!pickerUp && pickerBox}
 
       <button onClick={()=>save()} disabled={saving||(!outcome&&!note.trim())} className="w-full py-3 rounded-xl bg-indigo-600 text-white font-semibold disabled:opacity-40">
         {saving?"Saving…":"Save & Next →"}</button>

@@ -4459,8 +4459,32 @@ function sortLeads(leads,by){
   return cp;
 }
 
+/* The call card in a window over the admin Leads table, stepping through the list as it was when opened. */
+function LeadCardWindow({ids,startId,onClose,refresh,notify}){
+  const [pos,setPos]=useState(Math.max(0,ids.indexOf(startId)));
+  const lead=_leadsNow.find(function(l){ return l.ID===ids[pos]; });
+  const box=useRef(null);
+  useEffect(function(){ if(box.current) box.current.scrollTop=0; },[pos]);
+  useEffect(function(){ if(!lead) onClose(); },[lead]);      // deleted from the card
+  useEffect(function(){ const o=document.body.style.overflow; document.body.style.overflow="hidden"; return function(){ document.body.style.overflow=o; }; },[]);
+  if(!lead) return null;
+  const owner=String(lead["Assigned To"]||"").trim();
+  return ReactDOM.createPortal(
+    <div ref={box} className="fixed inset-0 bg-slate-900/50 z-50 overflow-y-auto p-3 sm:p-6" role="dialog" aria-modal="true">
+      <div className="max-w-2xl mx-auto space-y-2">
+        <div className="flex items-center justify-between gap-2 bg-white rounded-2xl px-4 py-2 text-sm">
+          <span className="text-slate-600">{owner?<React.Fragment>With <b>{owner}</b> · calls you log here count for {owner}</React.Fragment>:"Not with anyone, so calls won't be counted"}</span>
+          <button onClick={onClose} className="px-3 py-1.5 rounded-lg bg-slate-100 shrink-0">← Back to list</button>
+        </div>
+        <CallCard key={lead.ID} lead={lead} user={owner} actor="Team" position={pos+1} total={ids.length}
+          onPrev={()=>setPos(Math.max(0,pos-1))} onNext={()=>{ if(pos+1<ids.length) setPos(pos+1); else onClose(); }} onSaved={refresh} notify={notify}/>
+      </div>
+    </div>, document.body);
+}
+
 function AdminLeadTable({leads,byStatus,internNames,refresh,notify}){
   const [edit,setEdit]=useState(null);
+  const [opened,setOpened]=useState(null);   // {id, ids}: the lead card window
   async function assignOne(lead,who){ await apiPost({action:"bulkField", rows:[lead._row], field:"Assigned To", value:who}); notify("Assigned to "+who); refreshLight(); }
   const [sel,setSel]=useState({});
   const [delBusy,setDelBusy]=useState(false);
@@ -4522,6 +4546,7 @@ function AdminLeadTable({leads,byStatus,internNames,refresh,notify}){
   return (
     <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
       {edit && <EditLead lead={edit} onClose={()=>setEdit(null)} refresh={refresh} notify={notify}/>}
+      {opened && <LeadCardWindow ids={opened.ids} startId={opened.id} onClose={()=>setOpened(null)} refresh={refresh} notify={notify}/>}
       <div className="px-4 py-2 text-sm text-slate-500 border-b">{leads.length} leads</div>
       <div className="px-4 py-3 bg-indigo-50 border-b border-indigo-100 flex flex-wrap items-center gap-2 text-sm">
         <b>Give leads to</b>
@@ -4539,7 +4564,7 @@ function AdminLeadTable({leads,byStatus,internNames,refresh,notify}){
         <button disabled={delBusy} onClick={pickFirst} className="px-3 py-1 rounded-lg bg-white border border-indigo-200 text-indigo-700">Tick them</button>
         <span className="text-xs text-slate-500">or tick leads yourself below (hold Shift to tick a whole block)</span>
       </div>
-      {selIds.length>0 && !edit && ReactDOM.createPortal(
+      {selIds.length>0 && !edit && !opened && ReactDOM.createPortal(
         <div className="fixed bottom-20 inset-x-2 mx-auto z-40 w-fit px-4 py-2 rounded-2xl shadow-xl bg-amber-50 border border-amber-200 flex flex-wrap items-center gap-3 text-sm">
           <b>{selIds.length} selected</b>
           <button disabled={delBusy} onClick={giveSelected} className="px-3 py-1 rounded-lg bg-indigo-600 text-white disabled:opacity-50">{delBusy?"Working…":("Give "+selIds.length+" to "+(giveTo||"…"))}</button>
@@ -4558,7 +4583,7 @@ function AdminLeadTable({leads,byStatus,internNames,refresh,notify}){
               <tr key={l.ID||i} className={"border-t border-slate-100 "+(sel[l.ID]?"bg-indigo-50":"")}>
                 <td className="px-3 py-2"><input type="checkbox" checked={!!sel[l.ID]} onChange={e=>toggle(l.ID,e.nativeEvent.shiftKey)}/></td>
                 <td className="px-3 py-2 text-slate-400">{i+1}</td>
-                <td className="px-3 py-2 font-medium">{l.Clinic||l.Name}{l.Clinic&&l.Name?<div className="text-xs text-slate-400">{l.Name}</div>:null}</td>
+                <td className="px-3 py-2 font-medium"><button onClick={()=>setOpened({id:l.ID, ids:ids})} title="Open: WhatsApp, email, book a meeting" className="text-left hover:text-indigo-700 hover:underline">{l.Clinic||l.Name||"Open lead"}</button>{l.Clinic&&l.Name?<div className="text-xs text-slate-400">{l.Name}</div>:null}</td>
                 <td className="px-3 py-2">{l.City}</td>
                 <td className="px-3 py-2"><GradeBadge lead={l}/></td>
                 <td className="px-3 py-2 whitespace-nowrap"><WebsiteBadge lead={l}/> <MapsLink lead={l}/></td>
@@ -4571,6 +4596,7 @@ function AdminLeadTable({leads,byStatus,internNames,refresh,notify}){
                     {internNames.map(n=><option key={n}>{n}</option>)}</select>
                 </td>
                 <td className="px-3 py-2 whitespace-nowrap">
+                  <button onClick={()=>setOpened({id:l.ID, ids:ids})} className="px-2.5 py-0.5 rounded bg-indigo-600 text-white text-xs font-semibold mr-2">Open</button>
                   <button onClick={()=>setEdit(l)} className="text-slate-400 hover:text-indigo-600 mr-2">✎</button>
                   <button disabled={delBusy} onClick={()=>del(l)} title="Delete this lead" className="text-red-500 hover:text-red-700 text-xs border border-red-200 rounded px-1.5 py-0.5 disabled:opacity-40">Delete</button>
                 </td>
@@ -5335,7 +5361,19 @@ function InternView({user,leads,stats,refresh,notify,actor}){
   const lostDue=mineCat.filter(function(l){ const at=lostRevisitAt(l); return at && at.getTime()<=Date.now(); }).length;
 
   const [idx,setIdx]=useState(0);
-  useEffect(()=>{ setIdx(0); },[sel,fday,mode,sortBy,cat,city,gradeSel]);
+  // A studio clicked in the list opens in the call view at its own place in the queue.
+  const openRef=useRef(null), cardRef=useRef(null);
+  const [fromList,setFromList]=useState(false);
+  const [listAt,setListAt]=useState("");          // lead to scroll back to in the list
+  function openLead(id){ openRef.current=id; setFromList(true); setMode("call"); }
+  function backToList(){ setListAt(active?active.ID:""); setFromList(false); setMode("list"); }
+  useEffect(()=>{
+    const id=openRef.current; openRef.current=null;
+    const i=id?sorted.findIndex(function(l){ return l.ID===id; }):-1;
+    setIdx(Math.max(0,i));
+    if(id) setTimeout(function(){ if(cardRef.current) cardRef.current.scrollIntoView({block:"start"}); },0);
+    else { if(mode!=="call") setFromList(false); if(mode!=="list") setListAt(""); }
+  },[sel,fday,mode,sortBy,cat,city,gradeSel]);
   // A filter tap can shrink the list before the reset below runs; clamp so we never
   // render a lead that doesn't exist (that crash was the blank white page).
   const safeIdx=Math.min(idx, Math.max(0, sorted.length-1));
@@ -5420,7 +5458,7 @@ function InternView({user,leads,stats,refresh,notify,actor}){
         : mode==="board"
         ? <PipelineBoard leads={mine} refresh={refresh} notify={notify}/>
         : mode==="list"
-        ? <InternList mine={sorted} refresh={refresh} notify={notify} actor={actor} user={user}/>
+        ? <InternList mine={sorted} refresh={refresh} notify={notify} actor={actor} user={user} onOpen={openLead} focusId={listAt}/>
         : mode==="phone"
         ? <PhoneView mine={sorted}/>
         : mode==="close"
@@ -5429,9 +5467,11 @@ function InternView({user,leads,stats,refresh,notify,actor}){
               ? <div className="bg-white rounded-2xl border p-8 text-center text-slate-500">{emptyMsg}
                   {sel.indexOf("fresh")>=0 && cbList.length>0 && <div className="mt-4"><button onClick={()=>toggleChip("Call Back")} className="px-5 py-3 rounded-2xl bg-gradient-to-r from-violet-600 to-fuchsia-600 text-white font-semibold shadow-lg">📞 Start callbacks ({cbList.length})</button></div>}
                 </div>
-              : <CallCard key={active.ID} lead={active} user={user} actor={actor} position={safeIdx+1} total={sorted.length}
+              : <div ref={cardRef} className="space-y-2" style={{scrollMarginTop:"72px"}}>
+                {fromList && <button onClick={backToList} className="px-4 py-2 rounded-xl bg-white border border-slate-200 text-sm font-medium text-indigo-700">← Back to list</button>}
+                <CallCard key={active.ID} lead={active} user={user} actor={actor} position={safeIdx+1} total={sorted.length}
                   onPrev={()=>setIdx(Math.max(0,safeIdx-1))} onNext={()=>setAdvFrom(active.ID)}
-                  onSaved={refresh} notify={notify}/>)}
+                  onSaved={refresh} notify={notify}/></div>)}
     </div>
     <SplitDivider width={splitW} setWidth={setSplitW} containerRef={splitRef}/>
     <aside className={(showScript?"block":"hidden")+" order-first lg:order-none lg:block w-full lg:flex-1 lg:min-w-[18rem] lg:sticky lg:top-4"}>
@@ -5447,7 +5487,7 @@ function StatsBar({s,today}){
   return <div className="flex gap-4 bg-white rounded-xl border border-slate-200 px-4 py-2">{today!=null && todayItem(today)}{item("Queue",s.assigned)}{item("Contacted",s.contacted)}{item("Convos",s.convos)}{item("Meetings",s.meetings)}{item("Follow",s.followups)}</div>;
 }
 
-function InternListItem({l,refresh,notify,onEdit,actor,user}){
+function InternListItem({l,refresh,notify,onEdit,actor,user,onOpen}){
   const [pendingStatus,setPendingStatus]=useState(statusOf(l));
   const [note,setNote]=useState("");
   const [open,setOpen]=useState(false);
@@ -5517,10 +5557,10 @@ function InternListItem({l,refresh,notify,onEdit,actor,user}){
     return ()=>clearTimeout(autoRef.current);
   },[pendingStatus,note,choice.mode]);
   return (
-    <div className="border-t border-slate-100 p-3 first:border-0">
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="font-medium text-sm truncate">{l.Clinic||l.Name}</div>
+    <div id={"lead-"+l.ID} className="border-t border-slate-100 p-3 first:border-0" style={{scrollMarginTop:"80px"}}>
+      <div className="flex flex-wrap sm:flex-nowrap items-start justify-between gap-2">
+        <div className="min-w-0 w-full sm:w-auto">
+          <button onClick={()=>onOpen(l.ID)} title="Open in call view" className="block max-w-full font-medium text-sm truncate text-left hover:text-indigo-700 hover:underline">{l.Clinic||l.Name||"Open lead"}</button>
           <div className="text-[11px] text-slate-400 flex items-center gap-1.5 flex-wrap">
             <a href={"tel:"+telOf(l.Phone)} className={"text-base font-bold tracking-wide "+((!l.Phone||String(l.Phone).trim()==="")?"text-red-400":"text-slate-800")}>{l.Phone||"— add number"}</a>
             {l.City && <span>· {l.City}</span>}
@@ -5533,7 +5573,9 @@ function InternListItem({l,refresh,notify,onEdit,actor,user}){
         </div>
         <div className="flex items-center gap-1 shrink-0">
           {l.Phone && <a href={"tel:"+telOf(l.Phone)} className="px-2 py-1 rounded-lg bg-green-50 text-green-700 text-xs">📞</a>}
+          {waNumber(l.Phone) && <a href={waLink(l.Phone,waDetailsMsg(l))} target="_blank" rel="noopener" title="WhatsApp: send details" aria-label="WhatsApp: send details" className="px-2 py-1 rounded-lg bg-emerald-50 text-emerald-700 text-xs">💬</a>}
           <LinkIcons lead={l}/>
+          <button onClick={()=>onOpen(l.ID)} title="Open in call view: WhatsApp, email, book a meeting" className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-xs font-semibold">Open</button>
           <button onClick={()=>onEdit(l)} className="px-2 py-1 rounded-lg text-slate-400 hover:text-indigo-600 text-sm">✎</button>
           {canDelete(user,actor) && <button onClick={()=>deleteToBin(l,user||l["Assigned To"]||"",actor,refresh,notify)} title="Delete (moves to the Recycle bin)" className="px-2 py-1 rounded-lg text-red-500 border border-red-200 text-xs hover:text-red-700">Delete</button>}
         </div>
@@ -5562,20 +5604,22 @@ function InternListItem({l,refresh,notify,onEdit,actor,user}){
   );
 }
 
-function InternList({mine,refresh,notify,actor,user}){
+function InternList({mine,refresh,notify,actor,user,onOpen,focusId}){
   const [edit,setEdit]=useState(null);
-  const [limit,setLimit]=useState(60);
+  const [limit,setLimit]=useState(function(){ const i=focusId?mine.findIndex(function(l){ return l.ID===focusId; }):-1; return Math.max(60,i+10); });
+  const firstRun=useRef(true);
+  useEffect(function(){ const el=focusId&&document.getElementById("lead-"+focusId); if(el) el.scrollIntoView({block:"start"}); },[]);
   // Only mount a window of rows — rendering hundreds of cards at once is the main
   // cause of phone lag. "Show more" reveals the next batch.
-  useEffect(()=>{ setLimit(60); },[mine.length]);
+  useEffect(()=>{ if(firstRun.current){ firstRun.current=false; return; } setLimit(60); },[mine.length]);
   const shown=mine.slice(0,limit);
   return (
     <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
       {edit && <EditLead lead={edit} who={actor||user} onClose={()=>setEdit(null)} refresh={refresh} notify={notify}/>}
-      <div className="px-4 py-2 text-sm text-slate-500 border-b">{mine.length} shown · tap 📞 to call, 📍 for map, ✎ to edit</div>
+      <div className="px-4 py-2 text-sm text-slate-500 border-b">{mine.length} shown · tap a studio to open it, 💬 to WhatsApp the details, 📞 to call, ✎ to edit</div>
       {mine.length===0
         ? <div className="p-8 text-center text-sm text-slate-400">No leads in this view.</div>
-        : shown.map((l,i)=><InternListItem key={l.ID||i} l={l} refresh={refresh} notify={notify} onEdit={setEdit} actor={actor} user={user}/>)}
+        : shown.map((l,i)=><InternListItem key={l.ID||i} l={l} refresh={refresh} notify={notify} onEdit={setEdit} actor={actor} user={user} onOpen={onOpen}/>)}
       {mine.length>limit &&
         <button onClick={()=>setLimit(limit+60)} className="w-full py-3 text-sm text-indigo-600 border-t border-slate-100 hover:bg-slate-50">
           Show {Math.min(60,mine.length-limit)} more ({mine.length-limit} hidden)
@@ -5673,7 +5717,7 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
     Object.assign(patch,extra||{});
     const payload={action:"upsert", lead:patch};
     // count this as a logged call outcome (accurate cumulative stats)
-    if(effOutcome && !opts.noStat) payload.logStat={intern:user, outcome:effOutcome};
+    if(effOutcome && !opts.noStat && user) payload.logStat={intern:user, outcome:effOutcome};
     if(payload.logStat && isClosing(effOutcome)) payload.logStat.dial=false;   // closing a deal, not a new dial
     saveInBackground(payload);
     setSaving(false);

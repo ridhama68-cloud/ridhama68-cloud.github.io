@@ -225,7 +225,53 @@ function dialBack(saved,res){
   return {action:"unlogStat", opId:"nd-"+saved.opId, intern:saved.logStat.intern, outcome:NOT_A_DIAL,
     day:/^\d{4}-\d{2}-\d{2}$/.test(d) ? d : istDayOf(Date.now())};
 }
+/* OUTCOME HISTORY. The lead keeps only its latest status, so every saved outcome is also written as a
+   line in the notes: "[25 Dec 2026, 4:29 pm · Ridham] 📞 Voicemail — note typed with it".
+   📞 = counted as a call, 📌 = a status change that isn't a call. Sales (💰) and lost (🥀) lines are
+   read back by their exact start, so those stay as they are. */
+const OUTCOME_LINE=/^(📞|📌) ([^—(\n]+?)(?: \(([^)]*)\))?(?: — ([\s\S]*))?$/u;
+function recordOutcome(patch,outcome,who,isCall,tag){
+  if(!patch || !patch.ID || !outcome) return;
+  const live=_leadsNow.find(function(l){ return String(l.ID)===String(patch.ID); });
+  if(!live) return;                                  // never write over notes we can't see
+  const old=String(live.Notes||"").trim();
+  const label=(isCall?"📞 ":"📌 ")+outcome+(tag?" ("+tag+")":"");
+  let base=old;
+  // First line for a lead worked before this history existed: keep its previous outcome too.
+  const was=statusOf(live).trim();
+  if(!/^new$/i.test(was) && !notesEntries(old).some(function(e){ return e.outcome; })){
+    const d=/^(\d{4})-(\d{2})-(\d{2})/.exec(String(live["Last Follow-up Date"]||""));
+    const day=d?new Date(+d[1],d[2]-1,+d[3]).toLocaleDateString("en-IN",{dateStyle:"medium"}):"earlier";
+    base=(old?old+"\n":"")+"["+day+"] "+(isClosing(was)||/^dumped$/i.test(was)?"📌 "+was+" (earlier)":"📞 "+was+" (earlier call)");
+  }
+  const typed=patch.Notes===undefined ? "" : String(patch.Notes).trim();
+  if(typed && typed!==old && typed.indexOf(old)===0){    // a note was typed with this outcome: one line for both
+    const m=/^(\[[^\]]*\]) ([\s\S]*)$/.exec(typed.slice(old.length).trim());
+    if(m){ patch.Notes=(base?base+"\n":"")+m[1]+" "+(/^(💰 Landed|🥀 Lost)/.test(m[2])?m[2]:label+" — "+m[2]); return; }
+  }
+  if(typed && typed!==old) base=typed;
+  patch.Notes=noteWith({Notes:base},label,who);
+}
+// The notes as entries, oldest first. Lines without their own [stamp] belong to the entry above.
+function notesEntries(text){
+  const out=[];
+  String(text||"").split("\n").forEach(function(line){
+    if(!line.trim() || /^Maps: https?:/.test(line.trim())) return;
+    const m=/^\[([^\]]*(?:\d{4}|earlier)[^\]]*)\]\s*(.*)$/.exec(line.trim()), last=out[out.length-1];
+    if(m) out.push({stamp:m[1], text:m[2]});
+    else if(last && last.stamp) last.text+="\n"+line;
+    else out.push({stamp:"", text:line});
+  });
+  out.forEach(function(e){
+    const o=e.stamp && OUTCOME_LINE.exec(e.text);
+    if(o){ e.call=o[1]==="📞"; e.outcome=o[2].trim(); e.tag=o[3]||""; e.text=o[4]||""; }
+  });
+  return out;
+}
 function saveInBackground(payload){
+  if(payload.lead && payload.logStat && payload.logStat.outcome && !payload.fix)
+    recordOutcome(payload.lead, payload.logStat.outcome, payload.who||payload.logStat.intern, payload.logStat.dial!==false);
+  delete payload.who;
   const called=!payload.fix && payload.logStat && payload.logStat.outcome;
   const isDial=called && payload.logStat.dial!==false;
   if(isDial && !payload.opId && payload.lead && payload.lead.ID) payload.opId=linkedCallId(payload.lead.ID);
@@ -1423,20 +1469,21 @@ function useCallChoice(leadId,changed,status){
   const suggested=(!closing && last && Date.now()-last.t<SAME_CALL_MS) ? "same" : "new";
   return {last:last, setPick:setPick, closing:closing, status:status, mode:(closing && !last) ? "new" : (pick||suggested)};
 }
-function saveStatusChange(leadPatch,intern,status,choice){
+function saveStatusChange(leadPatch,intern,status,choice,who){
   if(choice.mode==="new"){
-    const p={action:"upsert", lead:leadPatch, logStat:{intern:intern||"", outcome:status}};
+    const p={action:"upsert", lead:leadPatch, logStat:{intern:intern||"", outcome:status}, who:who};
     if(isClosing(status)) p.logStat.dial=false;   // same as the call card
     saveInBackground(p); return;
   }
   const last=choice.last;
   // No linked call from today, or the same result again: only the lead changes.
-  if(!last || last.outcome===status){ saveInBackground({action:"upsert", lead:leadPatch}); return; }
+  if(!last || last.outcome===status){ recordOutcome(leadPatch,status,who||intern,false,"same call"); saveInBackground({action:"upsert", lead:leadPatch}); return; }
   const id="F"+Math.random().toString(36).slice(2,9).padEnd(7,"0")+"~"+last.id;
   const day=istDayOf(last.t);
   // Take the old result out first, so a dashboard reload after the upsert sees the final numbers.
   // Both wait in the saved queue, and each is applied only once if retried.
   saveInBackground({action:"unlogStat", opId:"fix-"+last.lastId, intern:last.intern, outcome:last.outcome, day:day});
+  recordOutcome(leadPatch,status,who||intern,false,"same call, was "+last.outcome);
   saveInBackground({action:"upsert", opId:id, lead:leadPatch, logStat:{intern:last.intern, outcome:status}, fix:true});
   gameShift(last.intern, day, last.outcome, "fix-"+last.lastId, -1);
   gameShift(last.intern, day, status, id, 1);
@@ -1461,7 +1508,7 @@ function busyCallBack(l,actor,notify){
   if(!intern){ saveInBackground({action:"upsert", lead:patch}); notify("Moved to Callbacks ⏰ (no one assigned, so not counted)"); return; }
   // A result logged in the last 10 minutes is the same call: replace it instead of adding a dial.
   const last=lastCallOf(l.ID);
-  saveStatusChange(patch, intern, "Call Back", {last:last, mode:(last && Date.now()-last.t<SAME_CALL_MS)?"same":"new"});
+  saveStatusChange(patch, intern, "Call Back", {last:last, mode:(last && Date.now()-last.t<SAME_CALL_MS)?"same":"new"}, actor);
   notify("Busy: moved to Callbacks ⏰");
 }
 function CallChoice({choice,intern}){
@@ -3511,7 +3558,8 @@ function CloseItem({item,refresh,notify}){
     // Logs a "Showed Up" event (dial:false so it doesn't count as a call) without changing the status,
     // so you can still close the meeting afterwards.
     setBusy(true);
-    const res=await apiPost({action:"upsert", lead:{ID:l.ID}, logStat:{intern:l["Assigned To"]||"", outcome:"Showed Up", dial:false}});
+    const seen={ID:l.ID}; recordOutcome(seen,"Showed Up",l["Assigned To"],false);
+    const res=await apiPost({action:"upsert", lead:seen, logStat:{intern:l["Assigned To"]||"", outcome:"Showed Up", dial:false}});
     setBusy(false); if(res.ok){ setShown(true); notify("Marked showed up ✓"); celebrate("Showed Up"); } else notify("Failed: "+res.error);
   }
   async function saveResched(){
@@ -4656,7 +4704,7 @@ function EditLead({lead,onClose,refresh,notify,who}){
     if(noteOnly){ /* keep status and dates as they are */ }
     else if(isMeeting){ patch["Meeting Date"]=dt.date; patch["Meeting Time"]=dt.time; }
     else if(isFollow){ patch["Followup Date"]=dt.date; patch["Followup Time"]=dt.time; patch["Followup Sent"]=""; }
-    if(countable){ saveStatusChange(patch, intern, f.Status, choice); notify("Saved ✓"); onClose(); return; }
+    if(countable){ saveStatusChange(patch, intern, f.Status, choice, who); notify("Saved ✓"); onClose(); return; }
     // Behind a queued save of the same lead, join the queue so that save can't overwrite this one.
     if(_outbox.some(function(p){ return p.lead && p.lead.ID===lead.ID; })){
       saveInBackground({action:"upsert", lead:patch}); notify("Saved ✓"); onClose(); return;
@@ -5529,11 +5577,12 @@ function InternListItem({l,refresh,notify,onEdit,actor,user,onOpen}){
     const outcome=statusOf(l), patch={ID:l.ID};
     if(note.trim()){ const entry="["+nowStamp()+(actor?(" · "+actor):"")+"] "+note.trim();
       const hist=String(l.Notes||"").trim(); patch.Notes=hist?(hist+"\n"+entry):entry; }
-    const p={action:"upsert", lead:patch, logStat:{intern:intern, outcome:outcome}};
+    const p={action:"upsert", lead:patch, logStat:{intern:intern, outcome:outcome}, who:actor||user};
+    const typed=!!note.trim();
     saveInBackground(p);
     setNote(""); setOpen(false);
     clearTimeout(againTimer.current);
-    setAgain({id:p.opId, intern:intern, outcome:outcome, day:todayISO()});
+    setAgain({id:p.opId, intern:intern, outcome:outcome, day:todayISO(), typed:typed, line:String(p.lead.Notes||"").split("\n").slice(typed?-note.trim().split("\n").length:-1).join("\n")});
     againTimer.current=setTimeout(function(){ setAgain(null); },10000);
     notify("Counted another call: "+outcome+" ✓");
   }
@@ -5544,6 +5593,9 @@ function InternListItem({l,refresh,notify,onEdit,actor,user,onOpen}){
     saveInBackground({action:"unlogStat", opId:"undo-"+a.id, intern:a.intern, outcome:a.outcome, day:a.day});
     gameShift(a.intern, a.day, a.outcome, "undo-"+a.id, -1);
     queueEvent({d:a.day, t:Date.now(), i:FIX_WHO, o:UNDONE, id:"F"+Math.random().toString(36).slice(2,9).padEnd(7,"0")+"~"+a.id});
+    // Its history line goes too; a note typed with it stays.
+    const live=_leadsNow.find(function(x){ return x.ID===l.ID; }), notes=String((live||l).Notes||""), at=a.line?notes.lastIndexOf(a.line):-1;
+    if(at>=0) saveInBackground({action:"upsert", lead:{ID:l.ID, Notes:(notes.slice(0,at)+(a.typed?a.line.replace(/\] 📞 [^—]* — /u,"] "):"")+notes.slice(at+a.line.length)).replace(/\n{2,}/g,"\n").trim()}});
     notify("Call taken back");
   }
 
@@ -5557,7 +5609,7 @@ function InternListItem({l,refresh,notify,onEdit,actor,user,onOpen}){
     if(statusChanged) patch.Status=pendingStatus;
     if(note.trim()){ const entry="["+nowStamp()+(actor?(" · "+actor):"")+"] "+note.trim();
       const hist=String(l.Notes||"").trim(); patch.Notes=hist?(hist+"\n"+entry):entry; }
-    if(countable) saveStatusChange(patch, l["Assigned To"], pendingStatus, choice);
+    if(countable) saveStatusChange(patch, l["Assigned To"], pendingStatus, choice, actor||user);
     else saveInBackground({action:"upsert", lead:patch});
     savingRef.current=false; setSaving(false);
     setNote(""); setOpen(false); notify("Saved ✓");
@@ -5724,6 +5776,34 @@ function LastOutcome({lead}){
     </div>
   );
 }
+// Every saved outcome and note, newest first.
+function CallHistory({lead}){
+  const list=useMemo(function(){ return notesEntries(lead.Notes).reverse(); },[lead.Notes]);
+  if(!list.length) return null;
+  const calls=list.filter(function(e){ return e.call; });
+  let fixed="", talks=0;    // newest first, so a "same call" correction is met before the call it corrects
+  list.forEach(function(e){
+    if(!e.outcome) return;
+    if(!e.call){ if(/^same call/.test(e.tag) && !fixed) fixed=e.outcome; return; }
+    const o=fixed||e.outcome; fixed="";
+    if(NON_CONVO.indexOf(o)<0 && !/^dumped$/i.test(o)) talks++;
+  });
+  return (
+    <div data-history className="bg-slate-50 rounded-xl p-3 max-h-72 overflow-y-auto">
+      <div className="text-xs font-semibold text-slate-500 mb-2">Call history and notes{calls.length>0 && <span className="font-normal"> · {calls.length} call{calls.length===1?"":"s"}, {talks} conversation{talks===1?"":"s"}</span>}</div>
+      {list.map(function(e,i){ return (
+        <div key={i} className="text-sm text-slate-700 py-1.5 border-t border-slate-200 first:border-0">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            {e.outcome && <StatusBadge status={e.outcome}/>}
+            {e.stamp && <span className="text-[11px] text-slate-500">{e.stamp}</span>}
+            {e.tag && <span className="text-[11px] text-slate-500 italic">{e.tag}</span>}
+          </div>
+          {e.text ? <div className="whitespace-pre-wrap break-words mt-0.5">{e.text}</div>
+            : e.outcome ? <div className="text-xs text-slate-400 mt-0.5">no note</div> : null}
+        </div>); })}
+    </div>
+  );
+}
 function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify}){
   const [outcome,setOutcome]=useState("");
   const [note,setNote]=useState("");
@@ -5753,7 +5833,8 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
     Object.assign(patch,extra||{});
     const payload={action:"upsert", lead:patch};
     // count this as a logged call outcome (accurate cumulative stats)
-    if(effOutcome && !opts.noStat && user) payload.logStat={intern:user, outcome:effOutcome};
+    if(effOutcome && !opts.noStat && user){ payload.logStat={intern:user, outcome:effOutcome}; payload.who=actor||user; }
+    else if(effOutcome && !opts.noStat) recordOutcome(patch,effOutcome,actor,false,"no one assigned, not counted");
     if(payload.logStat && isClosing(effOutcome)) payload.logStat.dial=false;   // closing a deal, not a new dial
     saveInBackground(payload);
     setSaving(false);
@@ -5884,11 +5965,7 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
 
       {lead.Recording && <LeadRecordings leadId={String(lead.ID)}/>}
 
-      {notesHistory &&
-        <div className="bg-slate-50 rounded-xl p-3 max-h-40 overflow-y-auto no-scrollbar">
-          <div className="text-xs font-semibold text-slate-400 mb-1">Notes history</div>
-          {notesHistory.split("\n").filter(line=>!/^Maps: https?:/.test(line.trim())).map((line,i)=><div key={i} className="text-sm text-slate-600 mb-1">{line}</div>)}
-        </div>}
+      <CallHistory lead={lead}/>
 
       <div className="space-y-2">
         <select value={outcome} onChange={e=>onOutcomeChange(e.target.value)} className={"w-full border rounded-xl px-3 py-2 "+(outcome?"border-indigo-400 ring-2 ring-indigo-100 font-semibold":"")}>

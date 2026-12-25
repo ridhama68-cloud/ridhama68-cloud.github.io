@@ -239,7 +239,7 @@ function recordOutcome(patch,outcome,who,isCall,tag){
   let base=old;
   // First line for a lead worked before this history existed: keep its previous outcome too.
   const was=statusOf(live).trim();
-  if(!/^new$/i.test(was) && !notesEntries(old).some(function(e){ return e.outcome; })){
+  if(!/^new$/i.test(was) && old.indexOf(CLEARED)<0 && !notesEntries(old).some(function(e){ return e.outcome; })){
     const d=/^(\d{4})-(\d{2})-(\d{2})/.exec(String(live["Last Follow-up Date"]||""));
     const day=d?new Date(+d[1],d[2]-1,+d[3]).toLocaleDateString("en-IN",{dateStyle:"medium"}):"earlier";
     base=(old?old+"\n":"")+"["+day+"] "+(isClosing(was)||/^dumped$/i.test(was)?"📌 "+was+" (earlier)":"📞 "+was+" (earlier call)");
@@ -254,19 +254,88 @@ function recordOutcome(patch,outcome,who,isCall,tag){
 }
 // The notes as entries, oldest first. Lines without their own [stamp] belong to the entry above.
 function notesEntries(text){
-  const out=[];
-  String(text||"").split("\n").forEach(function(line){
-    if(!line.trim() || /^Maps: https?:/.test(line.trim())) return;
-    const m=/^\[([^\]]*(?:\d{4}|earlier)[^\]]*)\]\s*(.*)$/.exec(line.trim()), last=out[out.length-1];
-    if(m) out.push({stamp:m[1], text:m[2]});
-    else if(last && last.stamp) last.text+="\n"+line;
-    else out.push({stamp:"", text:line});
+  const out=[], asks=[];
+  String(text||"").split("\n").forEach(function(line,n){
+    const raw=line.trim();
+    if(!raw || /^Maps: https?:/.test(raw)) return;
+    const ask=ASK_LINE.exec(raw);
+    if(ask){ asks.push({who:ask[1].split(" · ")[1]||"", when:ask[1].split(" · ")[0], key:ask[2], n:n}); return; }
+    if(hiddenNote(raw)) return;
+    const m=/^\[([^\]]*(?:\d{4}|earlier)[^\]]*)\]\s*(.*)$/.exec(raw), last=out[out.length-1];
+    if(m) out.push({stamp:m[1], text:m[2], raw:raw, at:[n]});
+    else if(last && last.stamp){ last.text+="\n"+line; last.at.push(n); }
+    else out.push({stamp:"", text:line, raw:raw, at:[n]});
   });
   out.forEach(function(e){
     const o=e.stamp && OUTCOME_LINE.exec(e.text);
     if(o){ e.call=o[1]==="📞"; e.outcome=o[2].trim(); e.tag=o[3]||""; e.text=o[4]||""; }
   });
+  asks.forEach(function(a){ const e=out.find(function(x){ return x.raw===a.key && !x.asked; }); if(e) e.asked=a; });
   return out;
+}
+/* DELETING A LOG. Only the admin deletes. Anyone else adds a hidden request line to the notes:
+   "[stamp · who] 🗑 Delete asked: <the log's own line>", which the admin approves or turns down.
+   "🗑 Logs cleared" stops the next save from bringing the old status back as an "earlier call". */
+const ASK_LINE=/^\[([^\]]*)\] 🗑 Delete asked: ([\s\S]*)$/u, CLEARED="🗑 Logs cleared";
+function hiddenNote(line){ const x=String(line||"").trim(); return /^Maps: https?:/.test(x) || ASK_LINE.test(x) || x.slice(-CLEARED.length)===CLEARED; }
+function logTitle(e){ return (e.outcome ? e.outcome+(e.text?" — "+e.text:"") : e.text).slice(0,120); }
+// The notes as they are on the server now, so a delete never wipes out a line someone just added.
+async function freshLead(id){
+  if(_drainedFull) await _drainedFull();
+  await new Promise(function(r){ setTimeout(r,50); });
+  return _leadsNow.find(function(l){ return l.ID===id; });
+}
+function withoutLines(notes,drop){ return String(notes||"").split("\n").filter(function(x,n){ return drop.indexOf(n)<0; }).join("\n").trim(); }
+async function askDeleteLog(id,raw,who){
+  const live=await freshLead(id), e=live && notesEntries(live.Notes).find(function(x){ return x.raw===raw && !x.asked; });
+  if(!e) return "That log is already gone or already requested";
+  saveInBackground({action:"upsert", lead:{ID:id, Notes:noteWith(live,"🗑 Delete asked: "+raw,who)}});
+  return "Sent to the admin for approval ✓";
+}
+async function dropDeleteRequest(id,raw){
+  const live=await freshLead(id), e=live && notesEntries(live.Notes).find(function(x){ return x.raw===raw && x.asked; });
+  if(e) saveInBackground({action:"upsert", lead:{ID:id, Notes:withoutLines(live.Notes,[e.asked.n])}});
+}
+// The counted call behind a log line, from the call-time log. null = not found (older calls weren't linked).
+async function countedCallOf(id,e){
+  const when=new Date(e.stamp.split(" · ")[0].replace(/\b([ap]m)\b/i,function(x){ return x.toUpperCase(); })).getTime();
+  if(!when) return null;
+  const r=await fetch(API_URL+"/events?from="+istDayOf(when-864e5)+"&to="+istDayOf(when+864e5)).then(function(x){ return x.json(); });
+  if(!r || !r.ok || !r.days) throw new Error("no call log");
+  const by={};
+  Object.keys(r.days).forEach(function(d){ r.days[d].forEach(function(x){ if(x[3]) by[x[3]]=x; }); });
+  let q=[]; try{ q=JSON.parse(localStorage.getItem(EV_Q)||"[]"); }catch(x){}
+  q.forEach(function(x){ by[x.id]=[x.t,x.i,x.o,x.id]; });
+  Object.keys(_callEv).forEach(function(k){ if(!by[k]) by[k]=_callEv[k]; });
+  const mine=correctedCalls(Object.keys(by).map(function(k){ return by[k]; })).filter(function(c){
+    return String(c.id).slice(-id.length-1)==="~"+id && by[c.id] && by[c.id][2]===e.outcome; });
+  const near=mine.filter(function(c){ return Math.abs(c.t-when)<150000; }).sort(function(a,b){ return Math.abs(a.t-when)-Math.abs(b.t-when); });
+  if(near.length) return near[0];
+  const day=mine.filter(function(c){ return Math.abs(c.t-when)<864e5; });   // saved in another time zone, or only a date
+  return day.length===1 ? day[0] : null;
+}
+async function deleteLog(id,raw){
+  const live=await freshLead(id);
+  const all=live ? notesEntries(live.Notes) : [], same=all.filter(function(x){ return x.raw===raw; });
+  const e=same.find(function(x){ return x.asked; }) || same[0];
+  if(!e) return "That log is already gone";
+  let c=null;
+  if(e.call){
+    try{ c=await countedCallOf(id,e); }
+    catch(x){ return "Not deleted: couldn't reach the call counts. Try again."; }
+  }
+  const gone=[e];
+  if(e.call) for(let k=all.indexOf(e)+1; k<all.length && !all[k].call; k++) if(/^same call/.test(all[k].tag||"")) gone.push(all[k]);   // its corrections
+  const drop=[]; gone.forEach(function(x){ x.at.forEach(function(n){ drop.push(n); }); if(x.asked) drop.push(x.asked.n); });
+  let notes=withoutLines(live.Notes,drop);
+  if(e.outcome && notes.indexOf(CLEARED)<0 && !notesEntries(notes).some(function(x){ return x.outcome; })) notes=noteWith({Notes:notes},CLEARED,"Team");
+  saveInBackground({action:"upsert", lead:{ID:id, Notes:notes}});
+  if(!c) return e.call ? "Log deleted ✓ (older call: the totals stay the same)" : "Log deleted ✓";
+  const day=istDayOf(c.t);
+  saveInBackground({action:"unlogStat", opId:"del-"+c.lastId, intern:c.intern, outcome:c.outcome, day:day});
+  gameShift(c.intern, day, c.outcome, "del-"+c.lastId, -1);
+  queueEvent({d:day, t:Date.now(), i:FIX_WHO, o:UNDONE, id:"F"+Math.random().toString(36).slice(2,9).padEnd(7,"0")+"~"+c.id});
+  return "Log deleted ✓ and taken off "+c.intern+"'s count";
 }
 function saveInBackground(payload){
   if(payload.lead && payload.logStat && payload.logStat.outcome && !payload.fix)
@@ -1741,7 +1810,7 @@ function lostPatch(l, info, who){
   return {ID:l.ID, Status:"Lost", Notes:noteWith(l,text,who), "Followup Date":info.revisit||"", "Followup Time":info.revisit?"11:00":"", "Followup Sent":""};
 }
 function lostInfoOf(l){
-  const lines=String(l.Notes||"").split("\n").filter(function(x){ return x.indexOf("🥀 Lost")>=0; });
+  const lines=String(l.Notes||"").split("\n").filter(function(x){ return x.indexOf("🥀 Lost")>=0 && !hiddenNote(x); });
   const last=lines[lines.length-1]||"";
   const m=last.match(/^\[([^\]·]*)[^\]]*\]\s*🥀 Lost — (.*?)(?: · revisit (.*))?$/);
   return m ? {when:String(m[1]).split(",")[0].trim(), reason:m[2], revisit:m[3]||""} : {when:"", reason:"", revisit:""};
@@ -1891,7 +1960,7 @@ function SearchOverlay({leads,onClose,refresh,notify,preset,who}){
     if(preset && k.length<2) return src.slice(0,500).map(function(l){ return {l:l, place:false, lines:[]}; });
     src.forEach(function(l){
       const placeHit = scope!=="notes" && ([l.Clinic,l.Name,l.City,l.Folder,l.Email,l.Website].some(function(v){ return foldText(v).indexOf(k)>=0; }) || (kd.length>=3 && digits(l.Phone).indexOf(kd)>=0));
-      const lines = scope!=="place" ? String(l.Notes||"").split("\n").filter(function(x){ return x && !/^Maps: https?:/.test(x.trim()) && foldText(x).indexOf(k)>=0; }) : [];
+      const lines = scope!=="place" ? String(l.Notes||"").split("\n").filter(function(x){ return x && !hiddenNote(x) && foldText(x).indexOf(k)>=0; }) : [];
       if(placeHit || lines.length) out.push({l:l, place:placeHit, lines:lines});
     });
     if(preset) return out.slice(0,500);
@@ -1899,7 +1968,7 @@ function SearchOverlay({leads,onClose,refresh,notify,preset,who}){
   },[leads,k,kd,scope,preset]);
   const cur = open ? ((leads||[]).find(function(l){ return l.ID===open.ID; }) || open) : null;
   const tabs=[["both","Both"],["place","🏪 Place"],["notes","📝 Notes"]];
-  const notesShown = cur ? String(cur.Notes||"").split("\n").filter(function(x){ return !/^Maps: https?:/.test(x.trim()); }).join("\n").trim() : "";
+  const notesShown = cur ? String(cur.Notes||"").split("\n").filter(function(x){ return !hiddenNote(x); }).join("\n").trim() : "";
   return (
     <div className="fixed inset-0 z-[55] bg-slate-900/50 flex items-start justify-center p-3 sm:p-8" onClick={onClose}>
       <div className="game-modal bg-white rounded-2xl shadow-2xl w-full max-w-2xl max-h-[88vh] flex flex-col" onClick={function(e){ e.stopPropagation(); }}>
@@ -2507,7 +2576,7 @@ function mapsUrl(lead){
   const p=digits(lead.Phone); return p?("https://www.google.com/maps/search/?api=1&query="+encodeURIComponent(p)):"";
 }
 // Latest line of a lead's appended notes history.
-function lastNote(lead){ const n=String(lead.Notes||"").trim(); if(!n) return ""; const lines=n.split("\n").filter(function(x){ return x && !/^Maps: https?:/.test(x.trim()); }); return lines[lines.length-1]||""; }
+function lastNote(lead){ const n=String(lead.Notes||"").trim(); if(!n) return ""; const lines=n.split("\n").filter(function(x){ return x && !hiddenNote(x); }); return lines[lines.length-1]||""; }
 
 // All upcoming meetings + follow-ups from a set of leads, soonest first.
 function upcomingEvents(leads){
@@ -3871,6 +3940,8 @@ function AdminView({leads,interns,stats,sessions,devices,refresh,notify}){
         ))}
       </div>
 
+      <DeleteRequests leads={leads} notify={notify}/>
+
       {section==="dashboard" && <React.Fragment>
         <WorkAsBar internNames={internNames} onOpen={setWorkAs}/>
         <MeetingSoon leads={leads} user="Team"/>
@@ -4678,7 +4749,7 @@ function EditLead({lead,onClose,refresh,notify,who}){
   const [touched,setTouched]=useState(false);   // any field other than the note
   const live=_leadsNow.find(function(l){ return l.ID===lead.ID; })||lead;
   const intern=live["Assigned To"]||"";
-  const history=String(live.Notes||"").split("\n").filter(function(x){ return x.trim() && !/^Maps: https?:/.test(x.trim()); }).reverse();
+  const history=String(live.Notes||"").split("\n").filter(function(x){ return x.trim() && !hiddenNote(x); }).reverse();
   const [f,setF]=useState({Clinic:lead.Clinic||"",Name:lead.Name||"",Phone:lead.Phone||"",Email:lead.Email||"",City:lead.City||"",Status:lead.Status||"New"});
   const [dt,setDt]=useState({
     date: lead["Meeting Date"]||lead["Followup Date"]||todayISO(),
@@ -5777,7 +5848,46 @@ function LastOutcome({lead}){
   );
 }
 // Every saved outcome and note, newest first.
-function CallHistory({lead}){
+function useLogDelete(notify){
+  const [busy,setBusy]=useState("");
+  async function run(key,job){
+    if(busy) return; setBusy(key);
+    try{ const msg=await job(); if(msg) notify(msg); }catch(x){ notify("Didn't work, try again"); }
+    setBusy("");
+  }
+  return [busy,run];
+}
+function confirmDeleteLog(e){ return window.confirm("Delete this log?\n\n"+logTitle(e)+"\n"+e.stamp+"\n\n"+(e.call?"If it's in the call counts, it comes off there too. ":"")+"This can't be undone."); }
+// Admin: every delete request waiting for an answer.
+function DeleteRequests({leads,notify}){
+  const [busy,run]=useLogDelete(notify);
+  const list=useMemo(function(){
+    const out=[];
+    (leads||[]).forEach(function(l){
+      if(String(l.Notes||"").indexOf("🗑 Delete asked:")<0) return;
+      notesEntries(l.Notes).forEach(function(e){ if(e.asked) out.push({l:l, e:e}); });
+    });
+    return out;
+  },[leads]);
+  if(!list.length) return null;
+  return (
+    <div data-requests className="bg-amber-50 border border-amber-200 rounded-2xl p-4">
+      <div className="font-semibold text-amber-900 mb-1">🗑 {list.length} request{list.length===1?"":"s"} to delete a log</div>
+      {list.map(function(x,i){ const k=x.l.ID+x.e.raw; return (
+        <div key={i} className="flex flex-wrap items-center gap-2 py-2 border-t border-amber-200 first:border-0 text-sm">
+          <div className="flex-1 min-w-[200px]">
+            <div className="font-medium">{x.l.Clinic||x.l.Name}</div>
+            <div className="text-slate-700 break-words">{logTitle(x.e)}</div>
+            <div className="text-xs text-slate-500">{x.e.stamp} · asked by {x.e.asked.who||"someone"}, {x.e.asked.when}</div>
+          </div>
+          <button disabled={!!busy} onClick={function(){ run(k,function(){ return deleteLog(x.l.ID,x.e.raw); }); }} className="px-3 py-1.5 rounded-lg bg-red-600 text-white font-medium disabled:opacity-50">{busy===k?"Working…":"Approve delete"}</button>
+          <button disabled={!!busy} onClick={function(){ run(k,async function(){ await dropDeleteRequest(x.l.ID,x.e.raw); return "Kept ✓"; }); }} className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 disabled:opacity-50">Keep it</button>
+        </div>); })}
+    </div>
+  );
+}
+function CallHistory({lead,who,isAdmin,notify}){
+  const [busy,run]=useLogDelete(notify);
   const list=useMemo(function(){ return notesEntries(lead.Notes).reverse(); },[lead.Notes]);
   if(!list.length) return null;
   const calls=list.filter(function(e){ return e.call; });
@@ -5797,7 +5907,16 @@ function CallHistory({lead}){
             {e.outcome && <StatusBadge status={e.outcome}/>}
             {e.stamp && <span className="text-[11px] text-slate-500">{e.stamp}</span>}
             {e.tag && <span className="text-[11px] text-slate-500 italic">{e.tag}</span>}
+            {e.stamp && (isAdmin || !e.asked) &&
+              <button disabled={!!busy} className="ml-auto text-xs text-red-600 px-2 py-1 rounded-lg hover:bg-red-50 disabled:opacity-50"
+                title={isAdmin?"Delete this log":"Ask the admin to delete this log"}
+                onClick={function(){
+                  if(isAdmin){ if(confirmDeleteLog(e)) run(e.raw,function(){ return deleteLog(lead.ID,e.raw); }); }
+                  else if(window.confirm("Ask the admin to delete this log?\n\n"+logTitle(e)+"\n"+e.stamp)) run(e.raw,function(){ return askDeleteLog(lead.ID,e.raw,who); });
+                }}>{busy===e.raw?"Working…":"🗑 Delete"}</button>}
           </div>
+          {e.asked && <div className="text-xs text-amber-700 mt-0.5">⏳ {isAdmin?(e.asked.who||"Someone")+" asked to delete this":"Waiting for the admin to approve the delete"}
+            <button disabled={!!busy} onClick={function(){ run(e.raw,async function(){ await dropDeleteRequest(lead.ID,e.raw); return isAdmin?"Kept ✓":"Request cancelled"; }); }} className="underline ml-2">{isAdmin?"Keep it":"Cancel"}</button></div>}
           {e.text ? <div className="whitespace-pre-wrap break-words mt-0.5">{e.text}</div>
             : e.outcome ? <div className="text-xs text-slate-400 mt-0.5">no note</div> : null}
         </div>); })}
@@ -5965,7 +6084,7 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
 
       {lead.Recording && <LeadRecordings leadId={String(lead.ID)}/>}
 
-      <CallHistory lead={lead}/>
+      <CallHistory lead={lead} who={actor||user} isAdmin={actor==="Team"} notify={notify}/>
 
       <div className="space-y-2">
         <select value={outcome} onChange={e=>onOutcomeChange(e.target.value)} className={"w-full border rounded-xl px-3 py-2 "+(outcome?"border-indigo-400 ring-2 ring-indigo-100 font-semibold":"")}>

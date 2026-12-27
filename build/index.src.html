@@ -118,13 +118,21 @@ const IDLE_MS = 240000;   // 4 minutes
 // Time of this browser's last real write (from the Worker's clock when available).
 // Sent with reads so a cached copy older than our own write is never served back to us.
 let _lastWriteAt=0;
+// Every request carries this device's pass (its id, plus the admin key when signed in as admin).
+// It is wrapped in one plain POST so the browser needs no extra permission round trip.
+function crmFetch(path, method, body){
+  return fetch(API_URL+"/x",{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},
+    body:JSON.stringify({m:method||"GET", p:path, b:body||"", d:getDeviceId(), a:getAdminKey()})});
+}
+let _lockedRef=null;   // set by App: what to do when the server says this device or key is no longer allowed
 const NO_SYNC_ACTIONS={sessionPing:1,sessionStart:1,sessionEnd:1,deviceCheck:1,deviceStatus:1,adminAuth:1,reconcile:1,markNoRecording:1,getRecordings:1,playRecording:1,getTranscript:1,scanRecordings:1,setCoachKey:1,getSales:1,saveSales:1,removeSales:1,muteSales:1};
 async function apiGet(action, extraQuery){
   const since=(_lastWriteAt && /^(list|bootstrap|getStats|getSessions|getDevices|getDailyCalls)$/.test(action)) ? ("&since="+_lastWriteAt) : "";
   const q = "?action=" + action + (extraQuery||"") + since;
   let r, j;
-  try{ r = await fetch(API_URL + q); j = await r.json(); }catch(e){ j = null; }
+  try{ r = await crmFetch("/" + q); j = await r.json(); }catch(e){ j = null; }
   if(!j || (j.ok===false && /upstream/i.test(j.error||""))){ r = await fetch(APPS_URL + "?action=" + action + (extraQuery||"")); j = await r.json(); }
+  if(j && j.locked && _lockedRef) _lockedRef();
   if(j && typeof j==="object" && r.headers.get("x-cache")==="stale") j._stale=true;
   return j;
 }
@@ -174,11 +182,7 @@ async function apiPost(payload){
   let lastErr = null;
   for(let attempt=0; attempt<8; attempt++){
     try{
-      const r = await fetch(API_URL, {
-        method:"POST",
-        headers:{"Content-Type":"text/plain;charset=utf-8"},
-        body: body
-      });
+      const r = await crmFetch("/", "POST", body);
       const res = await r.json();       // readable response == write persisted
       if(res && res.ok===false && /unauthori[sz]ed/i.test(String(res.error||"")) && adminKey && adminKey===keptAdminKey()) forgetAdminLogin();
       if(!(res && res.ok===false) && !NO_SYNC_ACTIONS[payload.action]){ const wt=Number(r.headers.get("x-worker-time")); _lastWriteAt = wt>0 ? wt : Date.now(); }
@@ -309,7 +313,7 @@ async function dropDeleteRequest(id,raw){
 async function countedCallOf(id,e){
   const when=new Date(e.stamp.split(" · ")[0].replace(/\b([ap]m)\b/i,function(x){ return x.toUpperCase(); })).getTime();
   if(!when) return null;
-  const r=await fetch(API_URL+"/events?from="+istDayOf(when-864e5)+"&to="+istDayOf(when+864e5)).then(function(x){ return x.json(); });
+  const r=await crmFetch("/events?from="+istDayOf(when-864e5)+"&to="+istDayOf(when+864e5)).then(function(x){ return x.json(); });
   if(!r || !r.ok || !r.days) throw new Error("no call log");
   const by={};
   Object.keys(r.days).forEach(function(d){ r.days[d].forEach(function(x){ if(x[3]) by[x[3]]=x; }); });
@@ -1470,7 +1474,7 @@ function flushEvents(){
   let q=[]; try{ q=JSON.parse(localStorage.getItem(EV_Q)||"[]"); }catch(x){}
   if(!q.length) return;
   _evBusy=true;
-  fetch(API_URL+"/events",{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({events:q})})
+  crmFetch("/events","POST",JSON.stringify({events:q}))
     .then(function(r){ return r.json(); })
     .then(function(r){
       if(r && r.ok && typeof r.added==="number"){
@@ -1502,7 +1506,7 @@ function loadCallEvents(){
   if(Date.now()-_callEvAt<15000) return;
   _callEvAt=Date.now();
   const day=istDayOf(Date.now());
-  fetch(API_URL+"/events?from="+day+"&to="+day).then(function(r){ return r.json(); }).then(function(r){
+  crmFetch("/events?from="+day+"&to="+day).then(function(r){ return r.json(); }).then(function(r){
     if(!r || !r.ok || !r.days) return;
     (r.days[day]||[]).forEach(function(e){ if(e[3]) _callEv[e[3]]=e; });
     _callEvSubs.slice().forEach(function(f){ f(Date.now()); });
@@ -1623,7 +1627,7 @@ function useCallEvents(from,to){
   useEffect(function(){
     let dead=false;
     setSt(function(s){ return Object.assign({},s,{loading:true}); });
-    fetch(API_URL+"/events?from="+from+"&to="+to).then(function(r){ return r.json(); }).then(function(r){
+    crmFetch("/events?from="+from+"&to="+to).then(function(r){ return r.json(); }).then(function(r){
       if(dead) return;
       setSt({loading:false, days:(r && r.ok && r.days && !Array.isArray(r.leads)) ? r.days : {}, ok:!!(r && r.ok && r.days)});
     }).catch(function(){ if(!dead) setSt({loading:false, days:{}, ok:false}); });
@@ -2124,7 +2128,7 @@ function SplitDivider({width,setWidth,containerRef}){
 
 /* ============ CALL SCRIPT (stored in the Cloudflare Worker) ============
    Everyone starts on the team script. The first save on a person's screen gives them their own copy. */
-const SCRIPT_URL = API_URL + "/script";
+const SCRIPT_URL = "/script";
 const SCRIPT_LOCAL = "reactivify.script";
 function scriptKey(who){ return who ? SCRIPT_LOCAL+":"+String(who).trim().toLowerCase() : SCRIPT_LOCAL+":team"; }
 function readLocalScript(who){ try{ return JSON.parse(localStorage.getItem(scriptKey(who))||"null"); }catch(e){ return null; } }
@@ -2141,7 +2145,7 @@ function ScriptPanel({user,who,onSaved}){
   const textRef=useRef(text); textRef.current=text;
   useEffect(function(){
     let dead=false;
-    fetch(SCRIPT_URL+(who?"?for="+encodeURIComponent(who):"")).then(function(r){ return r.ok?r.json():null; }).then(function(r){
+    crmFetch(SCRIPT_URL+(who?"?for="+encodeURIComponent(who):"")).then(function(r){ return r.ok?r.json():null; }).then(function(r){
       if(dead) return;
       if(r && r.ok && typeof r.text==="string"){
         const local=readLocalScript(who);
@@ -2166,7 +2170,7 @@ function ScriptPanel({user,who,onSaved}){
     if(st==="local"){ setSaved(t); writeLocalScript(who,t,false); return; }
     setSt("saving");
     try{
-      const r=await fetch(SCRIPT_URL,{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify(Object.assign({text:t,by:user}, who?{for:who}:{}))}).then(function(x){ return x.json(); });
+      const r=await crmFetch(SCRIPT_URL,"POST",JSON.stringify(Object.assign({text:t,by:user}, who?{for:who}:{}))).then(function(x){ return x.json(); });
       if(r&&r.ok){ setSaved(t); setMeta({by:r.by,at:r.at}); setOwn(!!who); setSt("ready"); if(onSaved) onSaved(); writeLocalScript(who,t,false); }
       else setSt("error");
     }catch(e){ setSt("error"); }
@@ -2175,7 +2179,7 @@ function ScriptPanel({user,who,onSaved}){
     if(!confirm((who===user?"Go back to the team script? Your own version":"Put "+who+" back on the team script? Their own version")+" will be removed.")) return;
     setSt("saving");
     try{
-      const r=await fetch(SCRIPT_URL,{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({for:who,reset:true})}).then(function(x){ return x.json(); });
+      const r=await crmFetch(SCRIPT_URL,"POST",JSON.stringify({for:who,reset:true})).then(function(x){ return x.json(); });
       if(r&&r.ok&&typeof r.text==="string"){ setText(r.text); setSaved(r.text); setMeta({by:r.by,at:r.at}); setOwn(false); setSt("ready"); writeLocalScript(who,r.text,false); if(onSaved) onSaved(); }
       else setSt("error");
     }catch(e){ setSt("error"); }
@@ -2227,7 +2231,7 @@ function ScriptManager({names}){
   const [who,setWho]=useState("");
   const [open,setOpen]=useState(false);
   const [own,setOwn]=useState({});
-  const load=useCallback(function(){ fetch(SCRIPT_URL+"?list=1").then(function(r){ return r.json(); }).then(function(r){ if(r&&r.ok&&r.own&&typeof r.own==="object") setOwn(r.own); }).catch(function(){}); },[]);
+  const load=useCallback(function(){ crmFetch(SCRIPT_URL+"?list=1").then(function(r){ return r.json(); }).then(function(r){ if(r&&r.ok&&r.own&&typeof r.own==="object") setOwn(r.own); }).catch(function(){}); },[]);
   useEffect(function(){ if(open) load(); },[open,load]);
   const has=function(n){ return !!own[String(n).trim().toLowerCase()]; };
   return (
@@ -2797,6 +2801,12 @@ function App(){
   },[configMissing]);
   const refresh=useCallback(async()=>{
     if(configMissing) return;
+    if(!user){   // the sign-in screen only needs the names
+      const l=await apiGet("roster").catch(function(){ return null; });
+      if(l && l.ok){ setInterns(l.interns||[]); try{ localStorage.setItem("reactivify_interns", JSON.stringify(l.interns||[])); }catch(e){} }
+      await loadSales().catch(function(){});
+      return;
+    }
     setLoading(true);
     // Interns only ever look at their own leads -- ask the server for just
     // those instead of downloading everyone's and filtering here. Admin
@@ -2825,7 +2835,13 @@ function App(){
     setLoading(false);
   },[configMissing,user,isSales,loadSales]);
 
-  useEffect(()=>{ if(user) refresh(); },[user,refresh]);
+  const waitingRef=useRef(false);   // a load was refused because the device or password wasn't through yet
+  useEffect(()=>{ _lockedRef=function(){
+    waitingRef.current=true;
+    if(user==="Team"){ forgetAdminLogin(); clearAdminKey(); setAdminAuthed(false); } else setDeviceOk(false);
+  }; },[user]);
+  useEffect(()=>{ if(user && (user!=="Team" || getAdminKey())) refresh(); },[user,refresh,adminAuthed]);
+  useEffect(()=>{ if(deviceOk && waitingRef.current){ waitingRef.current=false; refresh(); } },[deviceOk]);
   useEffect(()=>{ _toastRef=notify; _drainedLight=refreshLight; _drainedFull=refresh; },[refresh,refreshLight]);
   useEffect(()=>{
     if(_outbox.length) flushOutbox();
@@ -3204,7 +3220,7 @@ function DeviceGate({user,onApproved,onCancel}){
   useEffect(()=>{
     if(phase!=="pending") return;
     pollRef.current=setInterval(async()=>{
-      const s=await apiPost({action:"deviceStatus", deviceId});
+      const s=await apiPost({action:"deviceStatus", deviceId, name:user});
       if(s && s.ok && s.status==="approved"){ clearInterval(pollRef.current); onApproved(); }
       else if(s && s.ok && s.status==="denied"){ clearInterval(pollRef.current); setPhase("denied"); }
     },12000);
@@ -5257,7 +5273,7 @@ function TeamManager({interns,sales,refresh,notify}){
     const res=await apiPost({action:"editIntern", oldName:editing, name:eName.trim(), email:eEmail.trim()});
     setBusy(false);
     if(res.ok){
-      if(eName.trim()!==editing) fetch(SCRIPT_URL,{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({for:editing,renameTo:eName.trim()})}).catch(function(){});   // their own call script follows the new name
+      if(eName.trim()!==editing) crmFetch(SCRIPT_URL,"POST",JSON.stringify({for:editing,renameTo:eName.trim()})).catch(function(){});   // their own call script follows the new name
       notify("Updated "+eName); cancelEdit(); refresh(); } else notify("Failed: "+(res.error||"error"));
   }
   async function toggleMute(i){

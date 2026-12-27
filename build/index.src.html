@@ -2835,6 +2835,9 @@ function App(){
     setLoading(false);
   },[configMissing,user,isSales,loadSales]);
 
+  // Signing out of admin in one tab signs out every open tab on this device.
+  useEffect(()=>{ const h=function(e){ if(e.key===ADMIN_KEEP && !e.newValue){ clearAdminKey(); setAdminAuthed(false); } };
+    window.addEventListener("storage",h); return function(){ window.removeEventListener("storage",h); }; },[]);
   const waitingRef=useRef(false);   // a load was refused because the device or password wasn't through yet
   useEffect(()=>{ _lockedRef=function(){
     waitingRef.current=true;
@@ -2899,7 +2902,7 @@ function App(){
       <LostPrompt/>
       <SearchMount who={user} leads={isAdmin ? leads : leads.filter(function(l){ return String(l["Assigned To"]||"").trim().toLowerCase()===String(user||"").toLowerCase(); })} refresh={refresh} notify={notify}/>
       <Header user={user} isAdmin={isAdmin} session={session}
-        onSwitch={()=>{ if(isAdmin){ clearAdminKey(); setAdminAuthed(false); setUser(null); } else setLogoutOpen(true); }} onRefresh={refresh}
+        onSwitch={()=>{ if(isAdmin){ clearAdminKey(); setAdminAuthed(false); setUser(null); } else setLogoutOpen(true); }} onAdminLogout={()=>{ forgetAdminLogin(); clearAdminKey(); setAdminAuthed(false); setUser(null); notify("Signed out of the admin panel on this device"); }} onRefresh={refresh}
         loading={loading} notifPerm={notifPerm} onEnableNotif={askNotif}/>
       {loading && leads.length===0 &&
         <div className="bg-indigo-50 text-indigo-700 text-sm px-4 py-2 text-center">Loading your leads, this can take up to a minute the first time -- nothing has been deleted.</div>}
@@ -2936,7 +2939,7 @@ function WorkStatusBadge({session}){
   );
 }
 
-function Header({user,isAdmin,session,onSwitch,onRefresh,loading,notifPerm,onEnableNotif}){
+function Header({user,isAdmin,session,onSwitch,onAdminLogout,onRefresh,loading,notifPerm,onEnableNotif}){
   return (
     <div className="sticky top-0 z-40 bg-white/80 backdrop-blur-md border-b border-white/70 shadow-[0_1px_0_rgba(15,23,42,.06)] px-4 py-2.5 flex items-center justify-between">
       <div className="flex items-center gap-2.5">
@@ -2951,6 +2954,7 @@ function Header({user,isAdmin,session,onSwitch,onRefresh,loading,notifPerm,onEna
         <button onClick={openSearch} title="Search leads and notes ( / or Ctrl+K )" className="text-sm px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200">🔎 Search</button>
         <button onClick={onRefresh} className="text-sm px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200">{loading?"…":"↻"}</button>
         <button onClick={onSwitch} className="text-sm px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200">{isAdmin?"Switch":"Log out"}</button>
+        {isAdmin && <button onClick={onAdminLogout} className="text-sm px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200">Log out</button>}
       </div>
     </div>
   );
@@ -3179,7 +3183,8 @@ function AdminGate({onOk,onCancel}){
       <div className="text-3xl font-bold text-indigo-600 mb-1">Reactivify</div>
       <div className="text-slate-500 mb-8">Admin panel — enter password</div>
       <form onSubmit={submit} className="w-full max-w-sm flex flex-col gap-3">
-        <input type="password" autoFocus value={pw}
+        <input type="text" name="username" autoComplete="username" value="Admin" readOnly hidden/>
+        <input type="password" name="password" autoComplete="current-password" autoFocus value={pw}
           onChange={e=>{ setPw(e.target.value); setErr(false); }}
           placeholder="Password"
           className={"w-full px-4 py-3 rounded-2xl border shadow-sm outline-none "+(err?"border-red-400 focus:border-red-500":"border-slate-200 focus:border-indigo-400")}/>

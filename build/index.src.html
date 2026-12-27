@@ -118,7 +118,7 @@ const IDLE_MS = 240000;   // 4 minutes
 // Time of this browser's last real write (from the Worker's clock when available).
 // Sent with reads so a cached copy older than our own write is never served back to us.
 let _lastWriteAt=0;
-const NO_SYNC_ACTIONS={sessionPing:1,sessionStart:1,sessionEnd:1,deviceCheck:1,deviceStatus:1,adminAuth:1,reconcile:1,markNoRecording:1,getRecordings:1,playRecording:1,getTranscript:1,scanRecordings:1,setCoachKey:1};
+const NO_SYNC_ACTIONS={sessionPing:1,sessionStart:1,sessionEnd:1,deviceCheck:1,deviceStatus:1,adminAuth:1,reconcile:1,markNoRecording:1,getRecordings:1,playRecording:1,getTranscript:1,scanRecordings:1,setCoachKey:1,getSales:1,saveSales:1,removeSales:1,muteSales:1};
 async function apiGet(action, extraQuery){
   const since=(_lastWriteAt && /^(list|bootstrap|getStats|getSessions|getDevices|getDailyCalls)$/.test(action)) ? ("&since="+_lastWriteAt) : "";
   const q = "?action=" + action + (extraQuery||"") + since;
@@ -2760,6 +2760,17 @@ function App(){
   _leadsNow = leads;
   const [interns,setInterns]=useState(()=>{ try{ const c=localStorage.getItem("reactivify_interns"); return c?JSON.parse(c):[]; }catch(e){ return []; } });
   _gameTeam = interns;
+  // Sales team: takes the meetings, no calling. "reactivify.sales" marks who is signed in as sales.
+  const [salesMode,setSalesMode]=useState(function(){ try{ return localStorage.getItem("reactivify.sales")==="1"; }catch(e){ return false; } });
+  const [sales,setSales]=useState(function(){ try{ return JSON.parse(localStorage.getItem("reactivify_sales")||"[]")||[]; }catch(e){ return []; } });
+  const isSales = !!user && user!=="Team" && salesMode;
+  const pickUser=function(n,asSales){ try{ if(asSales) localStorage.setItem("reactivify.sales","1"); else localStorage.removeItem("reactivify.sales"); }catch(e){} setSalesMode(!!asSales); setUser(n); };
+  const loadSales=useCallback(function(){ return apiPost({action:"getSales"}).then(function(r){
+    if(!r || !r.ok || !Array.isArray(r.sales)) return;
+    setSales(r.sales);
+    try{ localStorage.setItem("reactivify_sales",JSON.stringify(r.sales.map(function(p){ return {name:p.name}; }))); }catch(e){}
+    if(isSales && !r.sales.some(function(p){ return p.name===user; })) pickUser(null);     // removed from the team
+  }); },[user,isSales]);
   const [stats,setStats]=useState({});
   const [sessions,setSessions]=useState([]);
   const [devices,setDevices]=useState([]);
@@ -2773,7 +2784,7 @@ function App(){
   const notify=(m)=>{ setToast(m); setTimeout(()=>setToast(""),2800); };
 
   // Intern work-session (clock-in / idle / logout). Inert for admin & logged-out.
-  const session = useWorkSession(user||"", !!user && user!=="Team");
+  const session = useWorkSession(user||"", !!user && user!=="Team" && !isSales);
 
   const refreshLight=useCallback(async()=>{
     if(configMissing) return;
@@ -2790,7 +2801,7 @@ function App(){
     // Interns only ever look at their own leads -- ask the server for just
     // those instead of downloading everyone's and filtering here. Admin
     // ("Team") still needs the full picture, so it keeps fetching everything.
-    const internOnly = user && user!=="Team";
+    const internOnly = user && user!=="Team" && !isSales;
     const listQuery = internOnly ? ("&assignedTo="+encodeURIComponent(user)) : "";
     // Speed: fire all four loads in parallel AND apply each as it lands, instead of
     // waiting on Promise.all -- stats/sessions/devices are small and usually land
@@ -2805,13 +2816,14 @@ function App(){
     };
     const tasks = [
       loadList(0),
+      loadSales(),
       apiGet("getStats").then(function(st){ if(st.ok) setStats(st.stats||{}); }),
       apiGet("getSessions").then(function(se){ if(se.ok) setSessions(se.sessions||[]); }),
       apiGet("getDevices").then(function(dv){ if(dv && dv.ok) setDevices(dv.devices||[]); })
     ].map(function(p){ return p.catch(function(e){ notify("Load failed: "+e); }); });
     await Promise.all(tasks);
     setLoading(false);
-  },[configMissing,user]);
+  },[configMissing,user,isSales,loadSales]);
 
   useEffect(()=>{ if(user) refresh(); },[user,refresh]);
   useEffect(()=>{ _toastRef=notify; _drainedLight=refreshLight; _drainedFull=refresh; },[refresh,refreshLight]);
@@ -2826,8 +2838,8 @@ function App(){
   // keep data fresh so countdowns/notifications stay accurate. Pause polling when
   // the tab is hidden (big battery/CPU win on phones) and use a lighter cadence.
   useEffect(()=>{ if(!user) return;
-    const id=setInterval(()=>{ if(!document.hidden) refresh(); },600000);
-    return ()=>clearInterval(id); },[user,refresh]);
+    const id=setInterval(()=>{ if(!document.hidden) refresh(); },isSales?180000:600000);
+    return ()=>clearInterval(id); },[user,refresh,isSales]);
 
   function askNotif(){
     if(!("Notification" in window)) return;
@@ -2841,7 +2853,7 @@ function App(){
     setUser(null);
   }
 
-  if(!user) return <Login interns={interns} onPick={setUser} onNeedInterns={refresh} configMissing={configMissing}/>;
+  if(!user) return <Login interns={interns} sales={sales} onPick={pickUser} onNeedInterns={refresh} configMissing={configMissing}/>;
 
   const isAdmin = user==="Team";
 
@@ -2853,6 +2865,8 @@ function App(){
   // reach their queue. Admin is exempt (handled above by the password).
   if(!isAdmin && !deviceOk)
     return <DeviceGate user={user} onApproved={()=>setDeviceOk(true)} onCancel={()=>setUser(null)}/>;
+
+  if(isSales) return <SalesView user={user} leads={leads} loading={loading} refresh={refresh} notify={notify} toast={toast} notifPerm={notifPerm} onEnableNotif={askNotif} onLogout={()=>pickUser(null)}/>;
 
   // Interns must clock in before they get their queue.
   if(!isAdmin && session.phase==="pending")
@@ -2878,7 +2892,7 @@ function App(){
       <NotifierMount events={events}/>
       <CountdownPill events={events}/>
       {isAdmin
-        ? <AdminView leads={leads} interns={interns} stats={stats} sessions={sessions} devices={devices} refresh={refresh} notify={notify}/>
+        ? <AdminView leads={leads} interns={interns} sales={sales} stats={stats} sessions={sessions} devices={devices} refresh={refresh} notify={notify}/>
         : <InternView user={user} leads={leads} stats={stats} refresh={refresh} notify={notify}/>}
       {!isAdmin && session.phase==="idle" &&
         <IdleOverlay session={session} onResume={session.resume} onLogout={()=>setLogoutOpen(true)}/>}
@@ -3102,25 +3116,28 @@ function CountdownPill({events}){
 }
 
 /* ================== LOGIN ================== */
-function Login({interns,onPick,onNeedInterns,configMissing}){
+function Login({interns,sales,onPick,onNeedInterns,configMissing}){
   useEffect(()=>{ if(!configMissing) onNeedInterns(); },[]);
-  const list = ["Team", ...interns.map(i=>i.name)];
+  const [salesOpen,setSalesOpen]=useState(false);
+  const list = salesOpen ? sales.map(i=>i.name) : ["Team", ...interns.map(i=>i.name)];
   const [kept,setKept]=useState(!!keptAdminKey());
   return (
     <div className="min-h-screen flex flex-col items-center justify-center px-6">
       <div className="w-16 h-16 rounded-3xl bg-gradient-to-br from-indigo-500 via-violet-500 to-fuchsia-500 text-white text-3xl font-black flex items-center justify-center shadow-xl mb-4 game-bounce">R</div>
       <div className="text-4xl font-extrabold tracking-tight bg-gradient-to-r from-indigo-600 via-violet-600 to-fuchsia-600 bg-clip-text text-transparent mb-1">Reactivify</div>
-      <div className="text-slate-500 mb-8">Lead Console · who's dialing today?</div>
+      <div className="text-slate-500 mb-8">{salesOpen?"Sales team · who's taking meetings?":"Lead Console · who's dialing today?"}</div>
       <div className="grid grid-cols-2 gap-3 w-full max-w-md">
         {list.map((n,i)=>(
-          <button key={n} onClick={()=>onPick(n)} style={{animationDelay:(i*45)+"ms"}}
+          <button key={n} onClick={()=>onPick(n,salesOpen)} style={{animationDelay:(i*45)+"ms"}}
             className={"game-row flex items-center gap-3 px-4 py-3.5 rounded-2xl font-semibold text-left border transition-all hover:-translate-y-0.5 hover:shadow-lg "+(n==="Team"?"bg-gradient-to-br from-indigo-600 via-violet-600 to-fuchsia-600 text-white border-transparent shadow-lg":"bg-white/90 border-slate-200 hover:border-indigo-300 shadow-sm")}>
             {n==="Team" ? <div className="w-10 h-10 rounded-full bg-white/20 flex items-center justify-center text-xl shrink-0">👑</div> : <Avatar name={n} size={40}/>}
-            <div className="min-w-0"><div className="truncate">{n}</div><div className={"text-xs font-normal "+(n==="Team"?"opacity-80":"text-slate-400")}>{n==="Team"?(kept?"Admin · signed in":"Admin"):"Tap to start"}</div></div>
+            <div className="min-w-0"><div className="truncate">{n}</div><div className={"text-xs font-normal "+(n==="Team"?"opacity-80":"text-slate-400")}>{n==="Team"?(kept?"Admin · signed in":"Admin"):salesOpen?"See meetings":"Tap to start"}</div></div>
           </button>
         ))}
       </div>
-      {interns.length===0 && <div className="text-xs text-slate-400 mt-4">Loading team…</div>}
+      {interns.length===0 && !salesOpen && <div className="text-xs text-slate-400 mt-4">Loading team…</div>}
+      {sales.length>0 && <button onClick={()=>setSalesOpen(!salesOpen)} className="mt-6 px-4 py-2 rounded-full text-sm bg-white border border-slate-200 text-slate-600 hover:border-indigo-300 hover:text-indigo-700">
+        {salesOpen?"← Back to callers":<span>In the sales team? <b>Click here</b></span>}</button>}
       {kept && <button onClick={()=>{ forgetAdminLogin(); clearAdminKey(); setKept(false); }} className="text-xs text-slate-400 hover:text-red-600 mt-5">🔒 Sign out admin on this device</button>}
     </div>
   );
@@ -3837,7 +3854,7 @@ function StatusFilter({pool,picked,onChange}){
   );
 }
 
-function AdminView({leads,interns,stats,sessions,devices,refresh,notify}){
+function AdminView({leads,interns,sales,stats,sessions,devices,refresh,notify}){
   const [section,setSection]=useState("dashboard");    // dashboard | leads | team
   const [sortBy,setSortBy]=useState("reviews");
   const [cityFilter,setCityFilter]=useState("All");
@@ -3986,7 +4003,7 @@ function AdminView({leads,interns,stats,sessions,devices,refresh,notify}){
       </React.Fragment>}
 
       {section==="team" && <React.Fragment>
-        <TeamManager interns={interns} refresh={refresh} notify={notify}/>
+        <TeamManager interns={interns} sales={sales} refresh={refresh} notify={notify}/>
         <DeviceAccess devices={devices} refresh={refresh} notify={notify}/>
         <ScriptManager names={internNames}/>
       </React.Fragment>}
@@ -5056,8 +5073,172 @@ function ArchivePanel({kind,refresh,notify}){
   );
 }
 
+/* ================== SALES TEAM SCREEN ==================
+   For the people who take the meetings: only meetings, no scripts, dials or scores. Same leads as the
+   CRM. The caller who booked keeps the credit; notes and results are stamped with the sales name. */
+const SALES_RUN_MS=30*60000;     // a meeting stays under Upcoming until it has had time to happen
+function salesBuckets(leads){
+  const b={up:[],due:[],won:[],lost:[],noshow:[]}, now=Date.now();
+  leads.forEach(function(l){
+    const s=statusOf(l).trim(), at=leadDateTime(l["Meeting Date"],l["Meeting Time"]), x={l:l,at:at};
+    if(/booked/i.test(s)) (at && at.getTime()+SALES_RUN_MS>now ? b.up : b.due).push(x);
+    else if(/^landed$/i.test(s)) b.won.push(x);
+    else if(isLost(l)) b.lost.push(x);
+    else if(/^no show$/i.test(s)) b.noshow.push(x);
+  });
+  const t=function(x){ return x.at?x.at.getTime():0; };
+  b.up.sort(function(a,c){ return t(a)-t(c); });
+  [b.due,b.won,b.lost,b.noshow].forEach(function(k){ k.sort(function(a,c){ return t(c)-t(a); }); });
+  return b;
+}
+function salesDay(at){
+  const d=new Date(at); d.setHours(0,0,0,0); const n=new Date(); n.setHours(0,0,0,0);
+  const k=Math.round((d-n)/86400000), s=at.toLocaleDateString("en-IN",{weekday:"long",day:"numeric",month:"short"});
+  return k===0?"Today, "+s:k===1?"Tomorrow, "+s:s;
+}
+function SalesMeeting({x,user,open,onToggle,notify,tab}){
+  const l=x.l, tz=leadTz(l), upcoming=tab==="up", tel=telOf(l.Phone), money=moneyOf(l);
+  const [note,setNote]=useState(""), [amt,setAmt]=useState(""), [form,setForm]=useState(""), [busy,setBusy]=useState("");
+  const [dt,setDt]=useState({date:todayISO(),time:"11:00"});
+  const flat=function(){ return note.trim().replace(/\n+/g," "); };
+  // Always written on top of the newest notes, so nothing a caller just added is lost.
+  async function run(k,make){
+    if(busy) return; setBusy(k);
+    try{ const p=make(await freshLead(l.ID)||l); if(p){ saveInBackground(p.p); notify(p.msg); setNote(""); setAmt(""); setForm(""); } }
+    finally{ setBusy(""); }
+  }
+  function result(live,patch,status,msg){
+    const p={action:"upsert", lead:patch, who:user, quiet:true};
+    if(statusOf(live).trim()!==status) p.logStat={intern:live["Assigned To"]||"", outcome:status, dial:false};   // same result again: counted once
+    return {p:p,msg:msg};
+  }
+  function saveNote(){ if(!flat()){ notify("Write what happened first"); return; }
+    run("note",function(live){ return {p:{action:"upsert",lead:{ID:l.ID,Notes:noteWith(live,flat(),user)}},msg:"Note saved ✓"}; }); }
+  function won(){ const n=Number(amt.replace(/[^\d]/g,""))||0, t=flat();
+    run("won",function(live){ const patch={ID:l.ID,Status:"Landed"};
+      const line=n?"💰 Landed "+inr(n)+(t?" — "+t:""):t; if(line) patch.Notes=noteWith(live,line,user);
+      return result(live,patch,"Landed","Marked won 🏆"); }); }
+  async function lost(){ const info=await askLost(l); if(!info) return; const t=flat(); if(t) info.details=(info.details?info.details+" ":"")+t;
+    run("lost",function(live){ return result(live,lostPatch(live,info,user),"Lost","Marked lost"); }); }
+  function noShow(){ const t=flat(); if(!window.confirm("Mark "+(l.Clinic||l.Name)+" as no show?")) return;
+    run("noshow",function(live){ const patch={ID:l.ID,Status:"No Show"}; if(t) patch.Notes=noteWith(live,t,user); return result(live,patch,"No Show","Marked no show"); }); }
+  function openMove(){ const cur={date:l["Meeting Date"]||todayISO(),time:l["Meeting Time"]||"11:00"}; setDt(l["Meeting Date"]?convertDT(cur.date,cur.time,IST_TZ,tz):cur); setForm(form==="move"?"":"move"); }
+  function move(){
+    if(!dt.date||!dt.time){ notify("Pick a date and time"); return; }
+    const ist=convertDT(dt.date,dt.time,tz,IST_TZ), at=zonedToTs(ist.date,ist.time,IST_TZ), t=flat();
+    if(at<Date.now()){ notify("That time has already passed"); return; }
+    run("move",function(live){ return {msg:"Meeting moved ✓", p:{action:"upsert", lead:{ID:l.ID,Status:"Meeting Booked","Meeting Date":ist.date,"Meeting Time":ist.time,"DayBefore Sent":"","1Hr Sent":"","30Min Sent":"",
+      Notes:noteWith(live,"Meeting moved to "+whenInTz(at,IST_TZ)+(t?" — "+t:""),user)}}}; }); }
+  const act="px-3 py-2 rounded-xl text-sm font-semibold disabled:opacity-50 ";
+  const waMsg=upcoming?waMeetingMsg(l,user):"";
+  return (
+    <div data-meeting={l.ID} className={"bg-white rounded-2xl border "+(open?"border-indigo-300 shadow-md":"border-slate-200")}>
+      <button onClick={onToggle} aria-expanded={open} className="w-full text-left px-4 py-3 flex items-center gap-3">
+        {x.at && <div className="shrink-0 w-20 text-sm"><div className="font-bold text-slate-800">{waClock(x.at)}</div>{!upcoming && <div className="text-xs text-slate-500">{x.at.toLocaleDateString("en-IN",{day:"numeric",month:"short"})}</div>}</div>}
+        <div className="min-w-0 flex-1">
+          <div className="font-semibold truncate">{l.Clinic||l.Name}</div>
+          <div className="text-xs text-slate-500 truncate">{[l.Clinic?l.Name:"",l.City,l["Assigned To"]?"booked by "+l["Assigned To"]:""].filter(Boolean).join(" · ")}</div>
+          {tab==="lost" && lostInfoOf(l).reason && <div className="text-xs text-rose-700 truncate mt-0.5">{lostInfoOf(l).reason}</div>}
+        </div>
+        {tab==="won" && money.landed>0 && <span className="text-sm font-bold text-emerald-700">{inr(money.landed)}</span>}
+        <span className="text-slate-400 text-xs">{open?"▲":"▼"}</span>
+      </button>
+      {open && <div className="px-4 pb-4 space-y-3 border-t border-slate-100 pt-3">
+        {tz!==IST_TZ && x.at && <div className="text-xs text-sky-800 bg-sky-50 border border-sky-200 rounded-lg px-2.5 py-1.5">Client's time: {meetWhenText(l,x.at)}</div>}
+        <div className="flex flex-wrap gap-2">
+          {(upcoming||tab==="due") && <a href={MEET_LINK} target="_blank" rel="noopener noreferrer" className={act+"bg-emerald-600 text-white"}>Join Meet</a>}
+          {tel && <a href={waLink(l.Phone,waMsg)} target="_blank" rel="noopener noreferrer" className={act+"bg-green-100 text-green-800"}>WhatsApp</a>}
+          {tel && <a href={"tel:"+tel} className={act+"bg-slate-100 text-slate-700"}>Call {l.Phone}</a>}
+          {upcoming && x.at && <a href={gcalUrl(l)} target="_blank" rel="noopener noreferrer" className={act+"bg-slate-100 text-slate-700"}>Add to calendar</a>}
+        </div>
+        <CallHistory lead={l} who={user} isAdmin={false} notify={notify}/>
+        <textarea value={note} onChange={e=>setNote(e.target.value)} rows={3} aria-label="What happened" placeholder="What happened in the meeting?" className="w-full border rounded-xl px-3 py-2 text-sm"/>
+        <div className="flex flex-wrap gap-2">
+          <button disabled={!!busy} onClick={saveNote} className={act+"bg-indigo-600 text-white"}>{busy==="note"?"Saving…":"Save note"}</button>
+          <button disabled={!!busy} onClick={()=>setForm(form==="won"?"":"won")} className={act+"bg-emerald-100 text-emerald-800"}>🏆 Won</button>
+          <button disabled={!!busy} onClick={lost} className={act+"bg-rose-100 text-rose-800"}>{busy==="lost"?"Saving…":"Lost"}</button>
+          <button disabled={!!busy} onClick={noShow} className={act+"bg-amber-100 text-amber-800"}>{busy==="noshow"?"Saving…":"No show"}</button>
+          <button disabled={!!busy} onClick={openMove} className={act+"bg-slate-100 text-slate-700"}>Reschedule</button>
+        </div>
+        {form==="won" && <div className="flex flex-wrap items-center gap-2 bg-emerald-50 rounded-xl p-3">
+          <input value={amt} onChange={e=>setAmt(e.target.value)} inputMode="numeric" autoFocus placeholder="Deal value in ₹ (optional)" aria-label="Deal value" className="border rounded-lg px-3 py-2 text-sm flex-1 min-w-[180px]"/>
+          <button disabled={!!busy} onClick={won} className={act+"bg-emerald-600 text-white"}>{busy==="won"?"Saving…":"Save as won"}</button></div>}
+        {form==="move" && <div className="bg-slate-50 rounded-xl p-3 space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <input type="date" aria-label="New date" value={dt.date} onChange={e=>setDt(Object.assign({},dt,{date:e.target.value}))} className="border rounded-lg px-3 py-2 text-sm"/>
+            <input type="time" aria-label="New time" value={dt.time} onChange={e=>setDt(Object.assign({},dt,{time:e.target.value}))} className="border rounded-lg px-3 py-2 text-sm"/>
+            <button disabled={!!busy} onClick={move} className={act+"bg-indigo-600 text-white"}>{busy==="move"?"Saving…":"Move meeting"}</button></div>
+          <TzHint lead={l} date={dt.date} time={dt.time}/></div>}
+      </div>}
+    </div>
+  );
+}
+const SALES_TABS=[["up","Upcoming","No upcoming meetings."],["due","Needs a result","Nothing waiting for a result."],["won","Won","No won meetings yet."],["lost","Lost","No lost meetings."],["noshow","No show","No missed meetings."]];
+function SalesView({user,leads,loading,refresh,notify,toast,notifPerm,onEnableNotif,onLogout}){
+  const [tab,setTab]=useState("up"), [open,setOpen]=useState(null), [q,setQ]=useState(""), [,tick]=useState(0);
+  useEffect(function(){ const id=setInterval(function(){ tick(function(n){ return n+1; }); },60000); return function(){ clearInterval(id); }; },[]);
+  const b=salesBuckets(leads), f=q.trim().toLowerCase();
+  const list=b[tab].filter(function(x){ return !f || [x.l.Clinic,x.l.Name,x.l.City,x.l.Phone].join(" ").toLowerCase().indexOf(f)>=0; });
+  const events=upcomingEvents(leads).filter(function(e){ return e.type==="Meeting"; });
+  let day="";
+  return (
+    <div className="min-h-screen pb-16">
+      <SyncBadge/><LostPrompt/><NotifierMount events={events}/>
+      <div className="sticky top-0 z-40 bg-white border-b border-slate-200 px-4 py-2.5 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0"><Avatar name={user} size={28}/><div className="min-w-0"><div className="font-bold leading-tight">Meetings</div><div className="text-xs text-slate-500 truncate">{user} · Sales team</div></div></div>
+        <div className="flex items-center gap-2">
+          {notifPerm==="default" && <button onClick={onEnableNotif} className="text-sm px-3 py-1.5 rounded-lg bg-amber-100 text-amber-800">Enable alerts</button>}
+          <button onClick={refresh} aria-label="Refresh" className="text-sm px-3 py-1.5 rounded-lg bg-slate-100">{loading?"…":"↻"}</button>
+          <button onClick={onLogout} className="text-sm px-3 py-1.5 rounded-lg bg-slate-100">Log out</button>
+        </div>
+      </div>
+      <div className="max-w-3xl mx-auto px-4 pt-4 space-y-3">
+        <div className="flex gap-1.5 overflow-x-auto pb-1">{SALES_TABS.map(function(t){ const on=tab===t[0]; return (
+          <button key={t[0]} onClick={()=>{ setTab(t[0]); setOpen(null); }} aria-pressed={on} className={"shrink-0 px-3 py-2 rounded-xl text-sm font-semibold border "+(on?"bg-indigo-600 text-white border-indigo-600":"bg-white text-slate-600 border-slate-200")}>{t[1]} <span className={on?"opacity-80":(t[0]==="due"&&b.due.length?"text-red-600":"text-slate-400")}>{b[t[0]].length}</span></button>); })}</div>
+        {b[tab].length>5 && <input value={q} onChange={e=>setQ(e.target.value)} placeholder="Search studio, owner, city or phone" className="w-full border border-slate-200 rounded-xl px-3 py-2 text-sm bg-white"/>}
+        {list.length===0 && <div className="text-sm text-slate-500 bg-white border border-slate-200 rounded-2xl p-6 text-center">{loading&&!leads.length?"Loading meetings…":f?"Nothing matches that search.":SALES_TABS.find(function(t){ return t[0]===tab; })[2]}</div>}
+        {list.map(function(x){
+          const h=tab==="up"?salesDay(x.at):"", head=h!==day; day=h;
+          return <React.Fragment key={x.l.ID}>{head && <div className="text-sm font-bold text-slate-700 pt-2">{h}</div>}
+            <SalesMeeting x={x} tab={tab} user={user} notify={notify} open={open===x.l.ID} onToggle={()=>setOpen(open===x.l.ID?null:x.l.ID)}/></React.Fragment>; })}
+      </div>
+      {toast && <Toast msg={toast}/>}
+    </div>
+  );
+}
+
 /* ================== TEAM MANAGEMENT ================== */
-function TeamManager({interns,refresh,notify}){
+// Sales members have their own list: they get meetings and meeting emails, never leads or call counts.
+function SalesMembers({sales,refresh,notify}){
+  const [edit,setEdit]=useState(null);   // {old,name,email}
+  const [busy,setBusy]=useState(false);
+  async function send(p,msg){
+    setBusy(true); const res=await apiPost(p); setBusy(false);
+    if(res && res.ok){ notify(msg); setEdit(null); refresh(); } else notify("Failed: "+((res&&res.error)||"error"));
+  }
+  return (
+    <div className="border-t border-slate-200 pt-3">
+      <div className="text-xs font-semibold text-slate-500">Sales team ({sales.length}) <span className="font-normal">· take the meetings and get an email when one is booked, moved or cancelled</span></div>
+      {sales.map(function(p){ return edit && edit.old===p.name
+        ? <div key={p.name} className="flex flex-wrap items-center gap-2 text-sm pt-2">
+            <input value={edit.name} onChange={e=>setEdit(Object.assign({},edit,{name:e.target.value}))} placeholder="Name" className="border rounded-lg px-2 py-1.5 text-sm"/>
+            <input value={edit.email} onChange={e=>setEdit(Object.assign({},edit,{email:e.target.value}))} placeholder="Email for meeting alerts" className="border rounded-lg px-2 py-1.5 text-sm flex-1 min-w-[220px]"/>
+            <button disabled={busy} onClick={()=>send({action:"saveSales",oldName:p.name,name:edit.name.trim(),email:edit.email.trim()},"Updated "+edit.name)} className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs disabled:opacity-50">{busy?"Saving…":"Save"}</button>
+            <button disabled={busy} onClick={()=>setEdit(null)} className="px-2 py-1.5 text-slate-500 text-xs">Cancel</button>
+          </div>
+        : <div key={p.name} className="flex flex-wrap items-center justify-between gap-2 text-sm pt-2">
+            <span><b>{p.name}</b> <span className={p.email?"text-slate-400":"text-amber-700"}>{p.email||"no email yet, so no meeting alerts"}</span>{p.muted && <span className="ml-2 text-[11px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-700">emails stopped</span>}</span>
+            <span className="flex items-center gap-3">
+              <button disabled={busy} onClick={()=>send({action:"muteSales",name:p.name,muted:!p.muted},p.muted?"Emails resumed":"Emails stopped")} className={"text-xs "+(p.muted?"text-emerald-600":"text-amber-600")}>{p.muted?"resume emails":"stop emails"}</button>
+              <button onClick={()=>setEdit({old:p.name,name:p.name,email:p.email||""})} className="text-indigo-600 text-xs">{p.email?"edit":"add email"}</button>
+              <button disabled={busy} onClick={()=>{ if(confirm("Remove "+p.name+" from the sales team?")) send({action:"removeSales",name:p.name},"Removed "+p.name); }} className="text-red-500 text-xs">remove</button>
+            </span>
+          </div>; })}
+    </div>
+  );
+}
+function TeamManager({interns,sales,refresh,notify}){
+  const [role,setRole]=useState("caller");
   const [open,setOpen]=useState(interns.length===0);
   const [name,setName]=useState(""); const [email,setEmail]=useState("");
   const [editing,setEditing]=useState(null);   // original name being edited
@@ -5065,7 +5246,7 @@ function TeamManager({interns,refresh,notify}){
   const [busy,setBusy]=useState(false);
   async function add(){
     if(!name.trim()){ notify("Enter a name"); return; }
-    const res=await apiPost({action:"addIntern", name:name.trim(), email:email.trim()});
+    const res=await apiPost({action:role==="sales"?"saveSales":"addIntern", name:name.trim(), email:email.trim()});
     if(res.ok){ notify("Added "+name); setName(""); setEmail(""); refresh(); } else notify("Failed: "+res.error);
   }
   function startEdit(i){ setEditing(i.name); setEName(i.name); setEEmail(i.email||""); }
@@ -5119,8 +5300,10 @@ function TeamManager({interns,refresh,notify}){
           <div className="flex flex-wrap gap-2 pt-2">
             <input value={name} onChange={e=>setName(e.target.value)} placeholder="Name (e.g. Priya)" className="border rounded-lg px-2 py-1.5 text-sm"/>
             <input value={email} onChange={e=>setEmail(e.target.value)} placeholder="Email — real inbox for reminders" className="border rounded-lg px-2 py-1.5 text-sm flex-1 min-w-[220px]"/>
+            <select value={role} onChange={e=>setRole(e.target.value)} aria-label="Type of member" className="border rounded-lg px-2 py-1.5 text-sm bg-white"><option value="caller">Caller</option><option value="sales">Sales member</option></select>
             <button onClick={add} className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-sm">Add member</button>
           </div>
+          <SalesMembers sales={sales} refresh={refresh} notify={notify}/>
         </div>}
     </div>
   );

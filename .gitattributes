@@ -1,0 +1,2 @@
+build/index.src.html -text
+lib/* -text

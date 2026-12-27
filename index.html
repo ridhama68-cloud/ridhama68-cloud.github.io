@@ -79,6 +79,15 @@ const { useState, useEffect, useMemo, useRef, useCallback } = React;
 // Requests go through the Cloudflare accelerator (cached reads, reliable writes).
 // APPS_URL is the original Google backend; reads fall back to it if the accelerator is down.
 const API_URL = "https://reactivifyapi.reactivify.workers.dev";
+// Attendance and app-open time also go to the employee app (hr.reactivify.com). Write-only from here.
+const HR_URL = "https://hr.reactivify.com/api/track";
+function hrPing(user, state){
+  try{
+    const phone=/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent||"");
+    fetch(HR_URL,{method:"POST",headers:{"Content-Type":"text/plain"},keepalive:true,
+      body:JSON.stringify({who:user, device:getDeviceId(), state:state, kind:phone?"phone":"laptop"})}).catch(function(){});
+  }catch(e){}
+}
 const APPS_URL = "https://script.google.com/macros/s/AKfycbw6_2z2rT-U2mmpFhRl8hysSYnxLqmyArFfZHUU9EnkbirL6wc4QchUs5rcXho28aOZVQ/exec";
 
 const OUTCOMES = [
@@ -103,7 +112,7 @@ function nextHourTime(){ const d=new Date(Date.now()+60*60000); return pad2(d.ge
 const NON_CONVO = ["Not Answering","Voicemail","Owner Not Available","Dr Not Available"];
 
 // Intern goes "idle" after this long with no activity (mouse/keys/touch/scroll).
-const IDLE_MS = 120000;   // 2 minutes
+const IDLE_MS = 240000;   // 4 minutes
 
 /* ================== API ================== */
 // Time of this browser's last real write (from the Worker's clock when available).
@@ -2629,7 +2638,7 @@ function useNotifier(events){
 }
 
 /* ================== WORK SESSION (clock-in / idle / logout) ==================
- * Tracks an intern's shift: they clock in on login, we watch for 2 min of
+ * Tracks an intern's shift: they clock in on login, we watch for 4 min of
  * inactivity (idle), they resume by tapping "Back to dialing", and we clock
  * them out on logout. Per-second counters live in refs (no re-render); only
  * the phase (working/idle) is React state. The backend just records the
@@ -2679,6 +2688,7 @@ function useWorkSession(user, enabled){
 
   const end = useCallback(async (extra)=>{
     keepShift(null);
+    hrPing(user,"out");
     try{ await apiPost(Object.assign({action:"sessionEnd", sid:sidRef.current, intern:user, workSec:workRef.current, idleSec:idleRef.current}, extra||{})); }catch(e){}
   },[user]);
 
@@ -2694,13 +2704,20 @@ function useWorkSession(user, enabled){
 
   // 1-second heartbeat: accumulate work/idle seconds (refs, no re-render) and
   // flip to idle after IDLE_MS of no activity.
+  // Seconds come from the clock, not from counting ticks: browsers slow timers down to about one
+  // a minute in a background tab. A longer gap means the device slept, so it isn't counted.
   useEffect(()=>{
     if(!enabled) return;
+    let last=Date.now(), saved=0;
     const id=setInterval(()=>{
-      const p=phaseRef.current;
-      if(p==="working"){ workRef.current++; if(Date.now()-lastActRef.current>IDLE_MS) setPhase("idle"); }
-      else if(p==="idle"){ idleRef.current++; }
-      if(sidRef.current && (workRef.current+idleRef.current)%5===0) keepShift({user:user, sid:sidRef.current, work:workRef.current, idle:idleRef.current, at:Date.now()});
+      const p=phaseRef.current, now=Date.now();
+      let sec=Math.floor((now-last)/1000);
+      if(sec<1) return;
+      last+=sec*1000;
+      if(sec>90) sec=0;
+      if(p==="working"){ workRef.current+=sec; if(now-lastActRef.current>IDLE_MS) setPhase("idle"); }
+      else if(p==="idle"){ idleRef.current+=sec; }
+      if(sidRef.current && now-saved>=5000 && (saved=now)) keepShift({user:user, sid:sidRef.current, work:workRef.current, idle:idleRef.current, at:Date.now()});
     },1000);
     return ()=>clearInterval(id);
   },[enabled,user]);
@@ -2710,6 +2727,14 @@ function useWorkSession(user, enabled){
     if(!enabled || !sidRef.current) return;
     if(phase==="idle"){ apiPost({action:"sessionPing", sid:sidRef.current, intern:user, status:"Idle", workSec:workRef.current, idleSec:idleRef.current}).catch(()=>{}); }
   },[phase]);
+
+  // Attendance: report when the shift starts or changes state, then every minute while the app is open.
+  useEffect(()=>{
+    if(!enabled || phase==="pending") return;
+    hrPing(user, phase);
+    const id=setInterval(()=>hrPing(user, phase),60000);
+    return ()=>clearInterval(id);
+  },[enabled,user,phase]);
 
   // 60s heartbeat so the admin dashboard sees a live "last active".
   useEffect(()=>{
@@ -2915,7 +2940,7 @@ function StartShift({user,onStart,onCancel}){
         {busy?"Starting…":"▶ Start dialing"}
       </button>
       <div className="text-xs text-slate-400 mt-6 max-w-xs">
-        Your work time starts now. If you're inactive for 2 minutes you'll be marked <b>Idle</b> until you tap back in.
+        Your work time starts now. If you're inactive for 4 minutes you'll be marked <b>Idle</b> until you tap back in.
       </div>
       <button onClick={onCancel} className="text-xs text-slate-400 mt-8 underline">Not you? Switch user</button>
     </div>
@@ -2931,7 +2956,7 @@ function IdleOverlay({session,onResume,onLogout}){
       <div className="bg-white rounded-3xl p-8 max-w-sm w-full text-center space-y-4 shadow-2xl">
         <div className="text-5xl">😴</div>
         <div className="text-xl font-bold">You've gone idle</div>
-        <div className="text-slate-500 text-sm">No activity for 2 minutes. Idle time so far: <b>{fmtDur(session.idleRef.current)}</b>. Tap below when you're back on the phones.</div>
+        <div className="text-slate-500 text-sm">No activity for 4 minutes. Idle time so far: <b>{fmtDur(session.idleRef.current)}</b>. Tap below when you're back on the phones.</div>
         <button onClick={onResume} className="w-full py-4 rounded-2xl bg-green-600 text-white text-lg font-bold">▶ Back to dialing</button>
         <button onClick={onLogout} className="text-xs text-slate-400 underline">Done for now — log out</button>
       </div>

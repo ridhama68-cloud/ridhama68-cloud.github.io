@@ -122,8 +122,9 @@ let _lastWriteAt=0;
 // It is wrapped in one plain POST so the browser needs no extra permission round trip.
 function crmFetch(path, method, body){
   return fetch(API_URL+"/x",{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},
-    body:JSON.stringify({m:method||"GET", p:path, b:body||"", d:getDeviceId(), a:getAdminKey()})});
+    body:JSON.stringify({m:method||"GET", p:path, b:body||"", d:getDeviceId(), a:getAdminKey(), u:_meName})});
 }
+let _meName="";        // who is signed in, for the activity history
 let _lockedRef=null;   // set by App: what to do when the server says this device or key is no longer allowed
 const NO_SYNC_ACTIONS={sessionPing:1,sessionStart:1,sessionEnd:1,deviceCheck:1,deviceStatus:1,adminAuth:1,reconcile:1,markNoRecording:1,getRecordings:1,playRecording:1,getTranscript:1,scanRecordings:1,setCoachKey:1,getSales:1,saveSales:1,removeSales:1,muteSales:1};
 async function apiGet(action, extraQuery){
@@ -202,7 +203,7 @@ async function apiPost(payload){
 const OUTBOX_KEY="reactivify.outbox";
 let _outbox=[]; try{ _outbox=JSON.parse(localStorage.getItem(OUTBOX_KEY)||"[]")||[]; }catch(e){ _outbox=[]; }
 let _flushing=false, _outboxStuck=false, _needFull=false;
-let _toastRef=null, _drainedLight=null, _drainedFull=null;
+let _toastRef=null, _drainedLight=null, _drainedFull=null, _listAt=0;
 // App's refreshLight, for components outside App.
 function refreshLight(){ if(_drainedLight) return _drainedLight(); }
 const _outboxSubs=[];
@@ -293,8 +294,11 @@ const ASK_LINE=/^\[([^\]]*)\] 🗑 Delete asked: ([\s\S]*)$/u, CLEARED="🗑 Log
 function hiddenNote(line){ const x=String(line||"").trim(); return /^Maps: https?:/.test(x) || ASK_LINE.test(x) || x.slice(-CLEARED.length)===CLEARED; }
 function logTitle(e){ return (e.outcome ? e.outcome+(e.text?" — "+e.text:"") : e.text).slice(0,120); }
 // The notes as they are on the server now, so a delete never wipes out a line someone just added.
-async function freshLead(id){
+async function freshLead(id,quick){
+  // Ask for a copy made after this moment: a slightly old one would undo or delete the wrong thing.
+  const before=_listAt; if(!quick) _lastWriteAt=Math.max(_lastWriteAt||0, Date.now()-1500);
   if(_drainedFull) await _drainedFull();
+  if(!quick && _listAt===before) throw new Error("Couldn't load the latest version of this lead. Check the internet and try again.");
   await new Promise(function(r){ setTimeout(r,50); });
   return _leadsNow.find(function(l){ return l.ID===id; });
 }
@@ -1480,9 +1484,11 @@ function flushEvents(){
       if(r && r.ok && typeof r.added==="number"){
         const sent=new Set(q.map(function(e){ return e.id; }));
         let cur=[]; try{ cur=JSON.parse(localStorage.getItem(EV_Q)||"[]"); }catch(x){}
-        try{ localStorage.setItem(EV_Q, JSON.stringify(cur.filter(function(e){ return !sent.has(e.id); }))); }catch(x){}
+        const left=cur.filter(function(e){ return !sent.has(e.id); });
+        try{ localStorage.setItem(EV_Q, JSON.stringify(left)); }catch(x){}
+        return left.length>0;        // something was added meanwhile: send it now, not in a minute
       }
-    }).catch(function(){}).then(function(){ _evBusy=false; });
+    }).catch(function(){}).then(function(more){ _evBusy=false; if(more) flushEvents(); });
 }
 setInterval(flushEvents, 60000);
 setTimeout(flushEvents, 4000);
@@ -2568,10 +2574,12 @@ function fmtCountdown(ms){
 }
 function fmtWhen(d){ return d.toLocaleString("en-IN",{weekday:"short",day:"numeric",month:"short",hour:"numeric",minute:"2-digit"}); }
 
-// Exact Google Maps place for each lead. maps.json (next to this page) maps lead ID -> Google place ID,
+// Exact Google Maps place for each lead: the data server's /maps gives lead ID -> Google place ID,
 // built from the scraper's "source URL". Leads imported later carry "Maps: <url>" in their notes.
 let MAPS_IDX={};
-const mapsReady=fetch("maps.json?v="+Math.floor(Date.now()/3600000),{cache:"no-cache"}).then(function(r){ return r.ok?r.json():{}; }).then(function(j){ MAPS_IDX=j||{}; }).catch(function(){});
+let _mapsAt=0;
+// Asked once this device is through; the list of places is not public.
+function loadMaps(){ if(_mapsAt) return; _mapsAt=1; crmFetch("/maps").then(function(r){ return r.json(); }).then(function(j){ if(j && !j.locked && j.ok!==false) MAPS_IDX=j; else _mapsAt=0; }).catch(function(){ _mapsAt=0; }); }
 function placeIdOf(lead){
   const id=lead && MAPS_IDX[lead.ID]; if(id) return id;
   const m=String((lead&&lead.Notes)||"").match(/!19s(ChIJ[\w-]+)/); return m?m[1]:"";
@@ -2768,6 +2776,7 @@ function App(){
   const [salesMode,setSalesMode]=useState(function(){ try{ return localStorage.getItem("reactivify.sales")==="1"; }catch(e){ return false; } });
   const [sales,setSales]=useState(function(){ try{ return JSON.parse(localStorage.getItem("reactivify_sales")||"[]")||[]; }catch(e){ return []; } });
   const isSales = !!user && user!=="Team" && salesMode;
+  _meName=user||"";
   const pickUser=function(n,asSales){ try{ if(asSales) localStorage.setItem("reactivify.sales","1"); else localStorage.removeItem("reactivify.sales"); }catch(e){} setSalesMode(!!asSales); setUser(n); };
   const loadSales=useCallback(function(){ return apiPost({action:"getSales"}).then(function(r){
     if(!r || !r.ok || !Array.isArray(r.sales)) return;
@@ -2811,6 +2820,7 @@ function App(){
     // Interns only ever look at their own leads -- ask the server for just
     // those instead of downloading everyone's and filtering here. Admin
     // ("Team") still needs the full picture, so it keeps fetching everything.
+    loadMaps();
     const internOnly = user && user!=="Team" && !isSales;
     const listQuery = internOnly ? ("&assignedTo="+encodeURIComponent(user)) : "";
     // Speed: fire all four loads in parallel AND apply each as it lands, instead of
@@ -2820,7 +2830,7 @@ function App(){
     // If the server answered from a slightly old cached copy, quietly re-fetch twice
     // (the fresh copy is being prepared in the background) so the screen catches up.
     const loadList = function(attempt){
-      return apiGet("list", listQuery).then(function(l){ if(l.ok){ setLeads(applyPending(l.leads||[])); setInterns(l.interns||[]);
+      return apiGet("list", listQuery).then(function(l){ if(l.ok){ _listAt++; setLeads(applyPending(l.leads||[])); setInterns(l.interns||[]);
         try{ localStorage.setItem("reactivify_interns", JSON.stringify(l.interns||[])); }catch(e){}
         if(l._stale && attempt<2) setTimeout(function(){ loadList(attempt+1).catch(function(){}); },15000); } });
     };
@@ -3516,6 +3526,12 @@ function CallLogs({me,isAdmin,names,leads,notify}){
   const [playing,setPlaying]=useState("");
   const [busy,setBusy]=useState(false);
   const [tick,setTick]=useState(0);
+  const [fix,setFix]=useState(null);
+  async function openFix(c,l){
+    const r=await crmJson("/activity?id="+encodeURIComponent(c.id)).catch(function(){ return null; });
+    const a=(r&&r.ok&&r.items[0])||null;
+    setFix({act:a, callId:c.id, t:c.t, leadId:l.ID, name:l.Clinic||l.Name, who:c.intern, outcome:c.outcome});
+  }
   // 30 days up to today, or up to an older day that was picked.
   const end=day<shiftIso(today,-29)?shiftIso(day,3):today, start=shiftIso(end,-29);
   const ev=useCallEvents(start,end);
@@ -3608,10 +3624,12 @@ function CallLogs({me,isAdmin,names,leads,notify}){
                 <span className={"px-2 py-0.5 rounded-full text-xs font-medium "+(/meeting booked|landed/i.test(r.c.outcome)?"bg-emerald-100 text-emerald-800":isConnect(r.c.outcome)?"bg-indigo-50 text-indigo-700":"bg-slate-100 text-slate-500")}>{r.c.outcome}</span>
                 {r.rec ? <RecPlayer key={r.rec.id} rec={r.rec} playing={playing} setPlaying={setPlaying}/>
                   : isConnect(r.c.outcome) && !recs.loading && !recs.err ? <span className="text-xs text-slate-400 py-1">No recording yet</span> : null}
+                {isAdmin && l && String(r.c.id).indexOf("~")>0 && <button onClick={()=>openFix(r.c,l)} title="Move this call to another lead, change its result, or undo it" className="px-3 py-1 rounded-lg bg-slate-100 text-xs font-semibold text-slate-700">Fix</button>}
               </div>
               {r.rec && <div className="sm:pl-[92px]"><RecCoaching rec={r.rec} coachingOn={recs.coaching}/></div>}
             </div>); })}</div>}
       </div>
+      {fix && <FixBox target={fix} leads={leads} notify={notify} onClose={()=>setFix(null)} onDone={()=>setFix(null)}/>}
       {loose.length>0 && <div className="bg-white rounded-2xl border border-amber-200 p-4 space-y-3">
         <div><div className="font-semibold text-sm">Recordings without a saved call ({loose.length})</div><div className="text-xs text-slate-500">No result was saved around the time of these recordings, or the number isn't in the CRM.</div></div>
         {loose.map(function(r){ return (
@@ -3624,6 +3642,239 @@ function CallLogs({me,isAdmin,names,leads,notify}){
     </div>);
 }
 
+/* ================== ACTIVITY HISTORY AND FIXING A LOG (admin only) ==================
+   The data server writes a line for every save: who, when, which lead, and what each field was and
+   became. FixBox takes a wrong log back, moves it to the right lead, or changes its result. */
+const FIX_CALL_KEYS={"Showed Up":1,"Dumped":1};     // logged with a dial that the formulas subtract
+const ACT_DATES=["Meeting Date","Meeting Time","Followup Date","Followup Time"];
+const ACT_HIDE=/ Sent$|^Last Follow-up Date$|^(Dialed|Convo|Website Sent|Booked|Showup|Closed) Date$/;
+function crmJson(path,method,body){ return crmFetch(path,method,body?JSON.stringify(body):"").then(function(r){ return r.json(); }); }
+function stampTime(stamp){ return new Date(String(stamp||"").split(" · ")[0].replace(/\b([ap]m)\b/i,function(x){ return x.toUpperCase(); })).getTime()||0; }
+function sameText(a,b){ return String(a==null?"":a).trim()===String(b==null?"":b).trim(); }
+// What a save added to the notes, or null when it did not simply add lines.
+function addedNotes(ch){ const n=ch&&ch.Notes; if(!n) return ""; const a=String(n[0]||"").trim(), b=String(n[1]||"").trim(); return b.indexOf(a)===0 ? b.slice(a.length).trim() : null; }
+async function callById(id,t){
+  const r=await crmJson("/events?from="+istDayOf(t-864e5)+"&to="+istDayOf(t+864e5));
+  if(!r || !r.ok || !r.days) throw new Error("Couldn't reach the call log. Try again.");
+  const list=[]; Object.keys(r.days).forEach(function(d){ list.push.apply(list,r.days[d]); });
+  return { call:correctedCalls(list).find(function(c){ return c.id===id; })||null, raw:list.find(function(e){ return e[3]===id && e[1]!==FIX_WHO; })||null };
+}
+function fixEvent(call,outcome){ queueEvent({d:istDayOf(call.t), t:Date.now(), i:FIX_WHO, o:outcome, id:"F"+Math.random().toString(36).slice(2,9).padEnd(7,"0")+"~"+call.id}); }
+// The lines of the notes that belong to this log.
+function linesOfLog(notes,ch,raw,t){
+  const all=notesEntries(notes), add=addedNotes(ch);
+  if(add){ const want=add.split("\n").map(function(x){ return x.trim(); }); return all.filter(function(e){ return want.indexOf(e.raw)>=0; }); }
+  if(!raw) return [];
+  const near=all.filter(function(e){ return e.call && e.outcome===raw[2] && Math.abs(stampTime(e.stamp)-t)<150000; });
+  return near.length ? [near[0]] : [];
+}
+// o = {kind:"undo"|"move"|"change", act, callId, t, leadId, to, outcome, dt}. Returns the message to show.
+async function applyFix(o){
+  const act=o.act, ch=(act&&act.info.ch)||null, stat=(act&&act.info.stat)||null;
+  const live=await freshLead(o.leadId);
+  if(!live) throw new Error("That lead is no longer in the list (it may be in the Bin).");
+  let call=null, raw=null;
+  if(o.callId){ const c=await callById(o.callId,o.t); call=c.call; raw=c.raw; }
+  if(stat && stat.dial && stat.intern && !call) throw new Error("This call was already taken off the count.");
+  const was=call?call.outcome:stat?stat.outcome:"", who=call?call.intern:stat?stat.intern:"", day=istDayOf(o.t);
+  const key=o.kind+"-"+(call?call.lastId:act.id), isCall=!!call || !!FIX_CALL_KEYS[was];
+  const tag={id:(act&&act.id)||o.callId||"", kind:o.kind, of:live.Clinic||live.Name||""};
+  const mine=linesOfLog(live.Notes,ch,raw,o.t), drop=[]; mine.forEach(function(e){ e.at.forEach(function(n){ drop.push(n); }); });
+  const send=function(lead,opId,kind){ saveInBackground({action:"upsert", opId:opId, lead:lead, fixes:Object.assign({},tag,kind?{kind:kind}:{}), quiet:true}); };
+  const count=function(take,add){ if(who) saveInBackground({action:"adjustStat", opId:"adj-"+key, intern:who, day:day, take:take&&{outcome:take,call:isCall}, add:add&&{outcome:add,call:isCall}}); };
+  let left="";
+
+  if(o.kind==="change"){
+    const p={ID:live.ID}, lines=String(live.Notes||"").split("\n");
+    if(sameText(statusOf(live),was)) p.Status=o.outcome; else left=" The lead keeps its newer status ("+statusOf(live)+").";
+    if(p.Status){
+      if(o.outcome==="Meeting Booked"){ p["Meeting Date"]=o.dt.date; p["Meeting Time"]=o.dt.time; }
+      else if(/booked/i.test(was)){ p["Meeting Date"]=""; p["Meeting Time"]=""; }
+      if(o.outcome==="Schedule Follow-up"){ p["Followup Date"]=o.dt.date; p["Followup Time"]=o.dt.time; p["Followup Sent"]=""; }
+      else if(/follow-up|call back/i.test(was)){ p["Followup Date"]=""; p["Followup Time"]=""; }
+    }
+    const e=mine.find(function(x){ return x.outcome; });
+    if(e){ lines[e.at[0]]="["+e.stamp+"] "+(e.call?"📞 ":"📌 ")+o.outcome+" (fixed by admin, was "+was+")"+(e.text?" — "+e.text.split("\n")[0]:""); p.Notes=lines.join("\n"); }
+    else p.Notes=noteWith(live,"📌 "+o.outcome+" (fixed by admin, was "+was+")","Team");
+    send(p,"fx-"+key);
+    count(was,o.outcome);
+    if(who){ gameShift(who,day,was,"adj-"+key,-1); gameShift(who,day,o.outcome,"adj-"+key,1); }
+    if(call) fixEvent(call,o.outcome);
+    await crmJson("/activity","POST",{id:tag.id,kind:"change",to:o.outcome}).catch(function(){});
+    return "Changed to "+o.outcome+" ✓"+left;
+  }
+
+  // Undo and move both put this lead back to how it was.
+  const p={ID:live.ID}; let notes=withoutLines(live.Notes,drop), newer=false;
+  if(ch){
+    Object.keys(ch).forEach(function(k){
+      if(k==="Notes" || ch[k][0]===null) return;
+      if(sameText(live[k],ch[k][1])) p[k]=ch[k][0]; else if(k==="Status") newer=true;
+    });
+    if(ch.Notes && addedNotes(ch)===null){ if(sameText(live.Notes,ch.Notes[1])) notes=String(ch.Notes[0]||""); else newer=true; }
+  } else if(sameText(statusOf(live),was)){
+    const prev=notesEntries(notes).filter(function(e){ return e.outcome; }).pop();
+    p.Status=prev?prev.outcome:"New";
+    if(/booked/i.test(was)){ p["Meeting Date"]=""; p["Meeting Time"]=""; }
+  } else newer=true;
+  if(!sameText(notes,live.Notes)) p.Notes=notes;
+  if(newer) left=" It has a newer change, which was kept.";
+
+  if(o.kind==="move"){
+    const to=_leadsNow.find(function(l){ return String(l.ID)===String(o.to); });
+    if(!to) throw new Error("Pick the lead it belongs to.");
+    const q={ID:to.ID}, tn=String(to.Notes||"").trim(), es=notesEntries(tn), later=es.find(function(e){ return stampTime(e.stamp)>o.t+60000; });
+    const text=mine.map(function(e){ return e.at.map(function(n){ return String(live.Notes).split("\n")[n]; }).join("\n"); }).join("\n")
+      || "["+new Date(o.t).toLocaleString("en-IN",{dateStyle:"medium",timeStyle:"short"})+" · "+(who||"Team")+"] "+(call?"📞 ":"📌 ")+was;
+    if(later){ const ls=tn.split("\n"); ls.splice(later.at[0],0,text); q.Notes=ls.join("\n"); } else q.Notes=tn?tn+"\n"+text:text;
+    if(later) left+=" "+(to.Clinic||to.Name)+" has a later log, so its status stays "+statusOf(to)+".";
+    else {
+      if(was || (ch&&ch.Status)) q.Status=was||ch.Status[1];
+      if(ch) ACT_DATES.forEach(function(k){ if(ch[k] && ch[k][1]) q[k]=ch[k][1]; });
+      q["Last Follow-up Date"]=day;
+    }
+    if(was){ if(!to["Dialed Date"]) q["Dialed Date"]=day; if(NON_CONVO.indexOf(was)<0 && was!=="Dumped" && !to["Convo Date"]) q["Convo Date"]=day; }
+    send(p,"fx-"+key); send(q,"fy-"+key,"moveto");
+    // Still the same person's call on the same day: the count stays, only the lead behind it changes.
+    if(call){ fixEvent(call,UNDONE); queueEvent({d:day, t:call.t, i:call.intern, o:call.outcome, id:linkedCallId(to.ID)||newOpId()}); }
+    await crmJson("/activity","POST",{id:tag.id,kind:"move",to:to.Clinic||to.Name||""}).catch(function(){});
+    return "Moved to "+(to.Clinic||to.Name)+" ✓"+left;
+  }
+  send(p,"fx-"+key);
+  if(was){ count(was,null); if(who) gameShift(who,day,was,"adj-"+key,-1); }
+  if(call) fixEvent(call,UNDONE);
+  await crmJson("/activity","POST",{id:tag.id,kind:"undo"}).catch(function(){});
+  return "Undone ✓"+(was&&who?" and taken off "+who+"'s count.":"")+left;
+}
+function FixBox({target,leads,onClose,onDone,notify}){
+  const t=target, stat=t.act&&t.act.info.stat, was=t.outcome||(stat&&stat.outcome)||"";
+  const [kind,setKind]=useState(was?"move":"undo"), [q,setQ]=useState(""), [to,setTo]=useState(null), [out,setOut]=useState(""), [busy,setBusy]=useState(false), [err,setErr]=useState("");
+  const [dt,setDt]=useState({date:todayISO(),time:"11:00"});
+  const lead=(leads||[]).find(function(l){ return String(l.ID)===String(t.leadId); });
+  const nq=q.trim().toLowerCase(), dig=nq.replace(/\D/g,"");
+  const found=nq.length<2?[]:(leads||[]).filter(function(l){ return String(l.ID)!==String(t.leadId) && ([l.Clinic,l.Name,l.City].join(" ").toLowerCase().indexOf(nq)>=0 || (dig.length>3 && String(l.Phone||"").replace(/\D/g,"").indexOf(dig)>=0)); }).slice(0,8);
+  const meeting=/booked/i.test(was), needDate=kind==="change" && (out==="Meeting Booked"||out==="Schedule Follow-up");
+  const ready=kind==="undo" || (kind==="move"&&to) || (kind==="change"&&out&&(!needDate||(dt.date&&dt.time)));
+  useEffect(function(){ const h=function(e){ if(e.key==="Escape") onClose(); }; window.addEventListener("keydown",h); return function(){ window.removeEventListener("keydown",h); }; },[]);
+  async function go(){
+    setBusy(true); setErr("");
+    try{ const m=await applyFix({kind:kind, act:t.act, callId:t.callId, t:t.t, leadId:t.leadId, to:to&&to.ID, outcome:out, dt:dt}); notify(m); onDone(); }
+    catch(e){ setErr(String(e.message||e)); setBusy(false); }
+  }
+  const opt=function(id,label,text){ return <button key={id} onClick={()=>setKind(id)} aria-pressed={kind===id} className={"text-left rounded-xl border px-3 py-2 "+(kind===id?"border-indigo-500 bg-indigo-50":"border-slate-200")}><div className="text-sm font-semibold">{label}</div><div className="text-xs text-slate-500">{text}</div></button>; };
+  return ReactDOM.createPortal(
+    <div className="fixed inset-0 z-50 bg-black/40 flex items-end sm:items-center justify-center p-0 sm:p-4" onClick={onClose}>
+      <div role="dialog" aria-label="Fix this log" onClick={e=>e.stopPropagation()} className="bg-white w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl p-5 space-y-3 max-h-[92vh] overflow-y-auto">
+        <div><div className="font-semibold text-lg">Fix this log</div>
+          <div className="text-sm text-slate-600">{was?<b>{was}</b>:"Change"} on <b>{(lead&&(lead.Clinic||lead.Name))||t.name||"this lead"}</b>{t.who?" by "+t.who:""}, {fmtWhen(new Date(t.t))}</div></div>
+        <div className="grid gap-2">
+          {was && opt("move","It belongs to another lead","Takes it off this lead and puts it on the right one. The call still counts.")}
+          {was && opt("change","The result is wrong","Same lead, same call, different result.")}
+          {opt("undo",was?"It should not exist":"Undo this change",was?"Takes it off the lead and off the count.":"Puts the lead back to how it was before.")}
+        </div>
+        {kind==="move" && (to
+          ? <div className="flex items-center justify-between rounded-xl bg-slate-50 px-3 py-2 text-sm"><span>Move to <b>{to.Clinic||to.Name}</b> <span className="text-slate-500">{[to.City,to.Phone].filter(Boolean).join(" · ")}</span></span><button onClick={()=>setTo(null)} className="text-indigo-600 text-xs">Change</button></div>
+          : <div><input autoFocus value={q} onChange={e=>setQ(e.target.value)} aria-label="Find the right lead" placeholder="Search the right studio, owner or phone" className="w-full border rounded-xl px-3 py-2 text-sm"/>
+              {found.map(function(l){ return <button key={l.ID} onClick={()=>setTo(l)} className="block w-full text-left px-3 py-2 text-sm hover:bg-slate-50 rounded-lg"><b>{l.Clinic||l.Name}</b> <span className="text-slate-500">{[l.City,l.Phone,statusOf(l),l["Assigned To"]].filter(Boolean).join(" · ")}</span></button>; })}
+              {nq.length>1 && !found.length && <div className="text-xs text-slate-500 px-3 py-2">No lead matches.</div>}</div>)}
+        {kind==="change" && <div className="flex flex-wrap gap-2">
+          <select value={out} onChange={e=>setOut(e.target.value)} aria-label="Right result" className="border rounded-xl px-3 py-2 text-sm"><option value="">Pick the right result…</option>{FIX_RESULTS.filter(function(x){ return x!==was; }).map(function(x){ return <option key={x}>{x}</option>; })}</select>
+          {needDate && <React.Fragment><input type="date" aria-label="Date" value={dt.date} onChange={e=>setDt(Object.assign({},dt,{date:e.target.value}))} className="border rounded-xl px-2 py-2 text-sm"/><input type="time" aria-label="Time (India)" value={dt.time} onChange={e=>setDt(Object.assign({},dt,{time:e.target.value}))} className="border rounded-xl px-2 py-2 text-sm"/><span className="text-xs text-slate-500 self-center">India time</span></React.Fragment>}
+        </div>}
+        {(meeting||needDate) && <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">This changes a meeting, so the calendar changes too, and the usual booking or cancellation emails can go out.</div>}
+        {err && <div className="text-sm text-red-600">{err}</div>}
+        <div className="flex justify-end gap-2"><button onClick={onClose} className="px-4 py-2 rounded-xl bg-slate-100 text-sm">Cancel</button>
+          <button onClick={go} disabled={!ready||busy} className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold disabled:opacity-50">{busy?"Working…":kind==="move"?"Move it":kind==="change"?"Change it":"Undo it"}</button></div>
+      </div>
+    </div>, document.body);
+}
+const FIX_RESULTS=["Not Answering","Voicemail","Owner Not Available","Call Back","Interested","Details Sent","Not Interested","Schedule Follow-up","Meeting Booked","No Show","Landed","Lost","Dumped"];
+function actText(a){
+  const i=a.info||{}, n=i.count, some=n?(n+" lead"+(n===1?"":"s")):(a.name||"a lead"), names=i.names&&i.names.length&&n>1?" ("+i.names.slice(0,4).join(", ")+(n>4?"…":"")+")":"";
+  switch(a.action){
+    case "upsert": if(i.fixes) return {undo:"Undid a log on ",move:"Took a misplaced log off ",moveto:"Moved a log from "+i.fixes.of+" to ",change:"Corrected a log on "}[i.fixes.kind]||"Fixed a log on ";
+      if(i.isNew) return "Added "; if(i.stat) return "Logged "+i.stat.outcome+" on "; return i.ch&&i.ch["Assigned To"]?"Reassigned ":i.ch&&i.ch.Status?"Changed the status of ":i.ch&&i.ch.Notes?"Wrote a note on ":"Edited ";
+    case "adjustStat": return "Count corrected for "+i.intern+" on "+i.day+(i.take?": "+i.take.outcome+" taken off":"")+(i.add?(i.take?", ":": ")+i.add.outcome+" added":"");
+    case "unlogStat": return "Took "+i.outcome+" off "+i.intern+"'s count for "+i.day;
+    case "bulkAssign": return "Gave "+(n?some:"leads")+" to "+(i.intern||"the team")+names;
+    case "bulkField": return "Set "+i.field+" to \""+(i.value==null?"":i.value)+"\" on "+some+names;
+    case "bulkImport": return "Uploaded leads"+(i.imported!=null?" ("+i.imported+" new)":"");
+    case "archive": return (i.state==="buried"?"Archived ":"Moved to the bin: ")+some+names;
+    case "restore": return "Brought back "+some+names;
+    case "delete": case "deleteMany": return "Deleted for good: "+some+names;
+    case "clearAll": return "Cleared all leads";
+    case "addIntern": return "Added team member "+i.name; case "editIntern": return "Edited team member "+(i.oldName||i.name)+(i.oldName&&i.oldName!==i.name?" → "+i.name:""); case "removeIntern": return "Removed team member "+(i.name||"");
+    case "setInternMuted": return (i.muted?"Muted ":"Unmuted ")+(i.name||"a member");
+    case "saveSales": return "Saved sales member "+i.name; case "removeSales": return "Removed sales member "+i.name; case "muteSales": return (i.muted?"Stopped emails for ":"Resumed emails for ")+i.name;
+    case "approveDevice": return "Approved a device"+(i.name?" for "+i.name:""); case "denyDevice": return "Denied a device"+(i.name?" for "+i.name:""); case "revokeDevice": return "Removed a device"+(i.name?" of "+i.name:"");
+    case "saveStats": return "Reset or edited the stats"; case "setCoachKey": return "Saved the coaching key"; case "internalMeeting": return "Booked an internal meeting"+(i.title?": "+i.title:"");
+    case "script": return "Call script of "+i.of+": "+i.kind; case "signIn": return "Signed in to the admin panel"; case "wrongPassword": return "Wrong admin password typed"; case "pageError": return "The screen crashed: "+i.msg;
+    default: return a.action;
+  }
+}
+function BackupCard({notify}){
+  const [st,setSt]=useState(null), [busy,setBusy]=useState("");
+  const load=function(){ crmJson("/backups").then(function(r){ setSt(r&&r.ok?r.items:[]); }).catch(function(){ setSt([]); }); };
+  useEffect(load,[]);
+  async function now(){ setBusy("now"); const r=await crmJson("/backups","POST",{}).catch(function(){ return null; }); setBusy(""); notify(r&&r.ok?"Backup made ✓ "+r.last.leads+" leads"+(r.last.drive?"":" (the Google Drive copy failed)"):"Backup failed: "+((r&&r.error)||"no answer")); load(); }
+  async function get(day){ setBusy(day); try{ const t=await (await crmFetch("/backups?day="+day)).text(); const u=URL.createObjectURL(new Blob([t],{type:"application/json"})), a=document.createElement("a"); a.href=u; a.download="reactivify-backup-"+day+".json"; a.click(); setTimeout(function(){ URL.revokeObjectURL(u); },5000); }catch(e){ notify("Couldn't download it. Try again."); } setBusy(""); }
+  if(!st) return null;
+  const last=st[0];
+  return (
+    <div className="bg-white rounded-2xl border border-slate-200 p-4 flex items-center justify-between gap-3 flex-wrap">
+      <div><div className="font-semibold text-sm">Backups</div><div className="text-xs text-slate-500">{last?"Last one: "+fmtWhen(new Date(last.at))+", "+last.leads+" leads. ":"None yet. "}Every night around 2 AM, kept 30 days here and in Google Drive.</div></div>
+      <div className="flex gap-2 items-center">
+        {st.length>0 && <select value="" disabled={!!busy} onChange={e=>e.target.value&&get(e.target.value)} aria-label="Download a backup" className="border rounded-xl px-2 py-1.5 text-sm"><option value="">Download…</option>{st.map(function(x){ return <option key={x.day} value={x.day}>{x.day} ({x.leads} leads)</option>; })}</select>}
+        <button onClick={now} disabled={!!busy} className="px-3 py-1.5 rounded-xl bg-slate-100 text-sm disabled:opacity-50">{busy==="now"?"Backing up…":"Back up now"}</button></div>
+    </div>);
+}
+function ActivityLog({leads,notify,onOpenLead}){
+  const [f,setF]=useState({kind:"",who:"",q:"",from:"",to:""}), [st,setSt]=useState({items:[],who:[],more:false,loading:true,err:""}), [tick,setTick]=useState(0), [fix,setFix]=useState(null), [open,setOpen]=useState("");
+  const set=function(k,v){ setF(function(x){ return Object.assign({},x,{[k]:v}); }); };
+  const url=function(before){ const p=new URLSearchParams(); Object.keys(f).forEach(function(k){ if(f[k]) p.set(k,f[k].trim()); }); if(before) p.set("before",before); return "/activity?"+p; };
+  useEffect(function(){ let dead=false; setSt(function(s){ return Object.assign({},s,{loading:true,err:""}); });
+    const id=setTimeout(function(){ crmJson(url()).then(function(r){ if(!dead) setSt(r&&r.ok?{items:r.items,who:r.who,more:r.more,loading:false,err:""}:{items:[],who:[],more:false,loading:false,err:(r&&r.error)||"Couldn't load the history."}); }).catch(function(){ if(!dead) setSt(function(s){ return Object.assign({},s,{loading:false,err:"Couldn't load the history. Refresh to try again."}); }); }); },f.q?350:0);
+    return function(){ dead=true; clearTimeout(id); }; },[f,tick]);
+  async function more(){ const r=await crmJson(url(st.items[st.items.length-1].t)).catch(function(){ return null; }); if(r&&r.ok) setSt(function(s){ return Object.assign({},s,{items:s.items.concat(r.items),more:r.more}); }); }
+  const here={}; (leads||[]).forEach(function(l){ here[String(l.ID)]=1; });
+  const canFix=function(a){ return a.action==="upsert" && a.lead && here[a.lead] && !a.fixed && !a.info.isNew && !a.info.fixes && a.info.ch && !Object.keys(a.info.ch).some(function(k){ return a.info.ch[k][0]===null; }); };
+  let day="";
+  return (
+    <div className="space-y-3">
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
+        <div className="flex items-start justify-between gap-2"><div><div className="font-semibold text-lg">🕘 Activity</div><div className="text-xs text-slate-500">Everything anyone saves in the CRM, from 28 Dec 2026 on. Use Fix on a wrong log to move, change or undo it.</div></div>
+          <button onClick={()=>setTick(tick+1)} aria-label="Refresh" className="px-3 py-1.5 rounded-lg bg-slate-100 text-sm">↻</button></div>
+        <div className="flex gap-2 flex-wrap">
+          <select value={f.kind} onChange={e=>set("kind",e.target.value)} aria-label="Type" className="border rounded-xl px-3 py-2 text-sm"><option value="">All activity</option><option value="calls">Outcomes logged</option><option value="edits">Notes and edits</option><option value="team">Admin and team</option></select>
+          <select value={f.who} onChange={e=>set("who",e.target.value)} aria-label="Person" className="border rounded-xl px-3 py-2 text-sm"><option value="">Everyone</option>{st.who.map(function(w){ return <option key={w}>{w}</option>; })}</select>
+          <input value={f.q} onChange={e=>set("q",e.target.value)} placeholder="Search studio, person or note" className="border rounded-xl px-3 py-2 text-sm flex-1 min-w-[180px]"/>
+          <input type="date" value={f.from} max={todayISO()} onChange={e=>setF(Object.assign({},f,{from:e.target.value,to:e.target.value}))} aria-label="Day" className="border rounded-xl px-2 py-2 text-sm"/>
+          {f.from && <button onClick={()=>setF(Object.assign({},f,{from:"",to:""}))} className="text-sm text-indigo-600">All days</button>}
+        </div>
+      </div>
+      <div className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100">
+        {st.err ? <div className="p-8 text-center text-sm text-red-600">{st.err}</div>
+          : !st.items.length ? <div className="p-8 text-center text-sm text-slate-500">{st.loading?"Loading…":f.q||f.kind||f.who||f.from?"Nothing matches.":"Nothing yet. New saves show up here."}</div>
+          : st.items.map(function(a){
+            const d=dayTitle(istDayOf(a.t)), head=d!==day; day=d;
+            const ch=a.info.ch||{}, keys=Object.keys(ch).filter(function(k){ return k!=="Notes" && !ACT_HIDE.test(k) && ch[k][0]!==null; }), note=a.action==="upsert"&&!a.info.isNew?addedNotes(ch):"";
+            return <React.Fragment key={a.id}>{head && <div className="px-4 py-2 text-xs font-bold text-slate-600 bg-slate-50">{d}</div>}
+              <div data-act={a.id} className="px-4 py-3 flex gap-3 items-start">
+                <div className="w-16 shrink-0 text-xs text-slate-500 tabular-nums pt-0.5">{recTime(a.t)}</div>
+                <div className="flex-1 min-w-0 text-sm">
+                  <div><b>{a.who}</b> <span className="text-slate-600">{actText(a).replace(/^./,function(c){ return c.toLowerCase(); })}</span>{a.action==="upsert" && (here[a.lead] ? <button onClick={()=>onOpenLead(a.lead)} className="font-semibold text-indigo-700 hover:underline text-left">{a.name||"(unnamed)"}</button> : <b>{a.name}</b>)}</div>
+                  {keys.length>0 && <div className="text-xs text-slate-500 mt-0.5 space-x-3">{keys.slice(0,open===a.id?99:4).map(function(k){ return <span key={k} className="inline-block">{k}: {ch[k][0]?<s>{ch[k][0].slice(0,60)}</s>:"(empty)"} → <b className="text-slate-700">{ch[k][1].slice(0,60)||"(empty)"}</b></span>; })}</div>}
+                  {note===null ? <div className="text-xs text-slate-500 mt-0.5">Notes were edited or a line was removed</div> : note ? <div onClick={()=>setOpen(open===a.id?"":a.id)} className={"text-xs text-slate-600 mt-0.5 whitespace-pre-wrap break-words cursor-pointer "+(open===a.id?"":"line-clamp-2")}>{note.replace(/^\[[^\]]*\] /gm,"")}</div> : null}
+                  {a.fixed && <div className="text-xs font-semibold text-amber-700 mt-0.5">{a.fixed.kind==="move"?"Moved to "+a.fixed.to:a.fixed.kind==="change"?"Changed to "+a.fixed.to:"Undone"}</div>}
+                </div>
+                {canFix(a) && <button onClick={()=>{ const s=a.info.stat; setFix({act:a, callId:s&&s.dial&&a.id.indexOf("~")>0?a.id:"", t:a.t, leadId:a.lead, name:a.name, who:a.who, outcome:s?s.outcome:""}); }} className="shrink-0 px-3 py-1 rounded-lg bg-slate-100 text-xs font-semibold text-slate-700">Fix</button>}
+              </div></React.Fragment>; })}
+        {st.more && <button onClick={more} className="w-full py-3 text-sm text-indigo-600">Show older</button>}
+      </div>
+      <BackupCard notify={notify}/>
+      {fix && <FixBox target={fix} leads={leads} notify={notify} onClose={()=>setFix(null)} onDone={()=>{ setFix(null); setTimeout(function(){ setTick(function(t){ return t+1; }); },2500); }}/>}
+    </div>);
+}
 // On a lead's card: every recorded call with this lead, newest first.
 function LeadRecordings({leadId}){
   const [st,setSt]=useState(null);
@@ -3876,6 +4127,7 @@ function StatusFilter({pool,picked,onChange}){
 }
 
 function AdminView({leads,interns,sales,stats,sessions,devices,refresh,notify}){
+  const [actLead,setActLead]=useState(null);
   const [section,setSection]=useState("dashboard");    // dashboard | leads | team
   const [sortBy,setSortBy]=useState("reviews");
   const [cityFilter,setCityFilter]=useState("All");
@@ -3990,7 +4242,7 @@ function AdminView({leads,interns,sales,stats,sessions,devices,refresh,notify}){
     );
   }
 
-  const tabs=[["dashboard","📊 Dashboard"],["analytics","📈 Analytics"],["calls","🎧 Call logs"],["leads","📇 Leads"],["pipeline","✅ Pipeline"],["team","👥 Team"],["archive","🗄 Archive"],["bin","🗑 Bin"]];
+  const tabs=[["dashboard","📊 Dashboard"],["analytics","📈 Analytics"],["calls","🎧 Call logs"],["activity","🕘 Activity"],["leads","📇 Leads"],["pipeline","✅ Pipeline"],["team","👥 Team"],["archive","🗄 Archive"],["bin","🗑 Bin"]];
   return (
     <div className="p-4 max-w-6xl mx-auto space-y-4">
       <div className="flex gap-1 bg-white/80 border border-slate-200 shadow-sm rounded-full p-1 w-max max-w-full overflow-x-auto no-scrollbar">
@@ -4032,6 +4284,8 @@ function AdminView({leads,interns,sales,stats,sessions,devices,refresh,notify}){
       {section==="archive" && <ArchiveSection leads={leads} refresh={refresh} notify={notify}/>}
       {section==="bin" && <ArchivePanel kind="bin" refresh={refresh} notify={notify}/>}
       {section==="analytics" && <Analytics isAdmin={true} names={internNames}/>}
+      {section==="activity" && <ActivityLog leads={leads} notify={notify} onOpenLead={setActLead}/>}
+      {actLead && <LeadCardWindow ids={[actLead]} startId={actLead} onClose={()=>setActLead(null)} refresh={refresh} notify={notify}/>}
       {section==="calls" && <CallLogs isAdmin={true} names={internNames} leads={leads} notify={notify}/>}
 
       {section==="leads" && <React.Fragment>
@@ -4250,14 +4504,26 @@ function PipelineBoard({leads,refresh,notify,members}){
   const byCol={}; PIPE_COLS.forEach(function(c){ byCol[c]=[]; });
   scoped.forEach(function(l){ const c=pipeStage(l); if(c) byCol[c].push(l); });
   async function apply(l,stage,extra){
-    const p={action:"upsert", lead:Object.assign({ID:l.ID},extra||{})};
-    if(stage==="Details Sent"){ p.lead.Status="Details Sent"; p.logStat={intern:l["Assigned To"]||"", outcome:"Details Sent", dial:false}; }
-    else if(stage==="Meeting Booked"){ p.lead.Status="Meeting Booked"; p.logStat={intern:l["Assigned To"]||"", outcome:"Meeting Booked", dial:false}; }
-    else if(stage==="Showed up"){ if(!/meeting booked/i.test(l.Status||"")) p.lead.Status="Meeting Booked"; p.logStat={intern:l["Assigned To"]||"", outcome:"Showed Up", dial:false}; }
-    else if(stage==="Closed"){ p.lead.Status="Landed"; p.logStat={intern:l["Assigned To"]||"", outcome:"Landed", dial:false}; }
-    else if(stage==="Working"){ p.lead.Status="Interested"; }
+    const p={action:"upsert", lead:Object.assign({ID:l.ID},extra||{})}, from=pipeStage(l), who=l["Assigned To"]||"";
+    const result={"Details Sent":"Details Sent","Meeting Booked":"Meeting Booked","Showed up":"Showed Up","Closed":"Landed"}[stage];
+    // A stage counts once: not when a card goes backwards, and not when it returns to where it already was.
+    const back=PIPE_COLS.indexOf(stage)<PIPE_COLS.indexOf(from);
+    const been=stage==="Closed" ? !!l["Closed Date"] : stage==="Meeting Booked" ? !!l["Booked Date"] && String(l["Meeting Date"]||"")===String((extra||{})["Meeting Date"]||"")
+      : stage==="Details Sent" ? notesEntries(l.Notes).some(function(e){ return /^(details|website) sent$/i.test(e.outcome||""); })
+      : stage==="Showed up" ? (function(){      // yes, unless a new meeting was booked since
+          const es=notesEntries(l.Notes).filter(function(e){ return /^(showed up|meeting booked)$/i.test(e.outcome||"") && !/not counted/.test(e.tag+e.text); });
+          return es.length>0 && /^showed up$/i.test(es[es.length-1].outcome); })() : false;
+    p.lead.Status={"Details Sent":"Details Sent","Meeting Booked":"Meeting Booked","Showed up":"Meeting Booked","Closed":"Landed","Working":"Interested"}[stage];
+    if(from==="Showed up" && stage!=="Closed") p.lead["Showup Date"]="";     // or the card would jump straight back
+    if(back || been){
+      if(stage==="Showed up") p.lead["Showup Date"]=l["Showup Date"]||todayISO();
+      if(result) recordOutcome(p.lead,result,who,false,"moved on the board, not counted again");
+      p.quiet=true; saveInBackground(p); notify("→ "+stage); return;
+    }
+    if(result) p.logStat={intern:who, outcome:result, dial:false};
     // Showed up waits for the server: its column needs the date the server stamps.
     if(stage!=="Showed up"){ p.quiet=true; saveInBackground(p); notify("→ "+stage); return; }
+    recordOutcome(p.lead,result,who,false);
     const res=await apiPost(p); if(res.ok){ notify("→ "+stage); refreshLight(); } else notify("Failed: "+(res.error||""));
   }
   function move(l,stage){ if(!stage||stage===pipeStage(l)) return; if(stage==="Meeting Booked"){ setDt({date:l["Meeting Date"]||todayISO(), time:l["Meeting Time"]||"11:00"}); setBook({lead:l}); } else apply(l,stage); }
@@ -4337,6 +4603,12 @@ function FunnelDashboard({leads,internNames}){
     else if(mode==="all"){ from="2020-01-01"; }
     setRange({mode:mode, from:from, to:to});
   }
+  // "Today", "Last 7 days" and so on move with the calendar, also when the page stays open overnight.
+  useEffect(function(){
+    const f=function(){ if(range.mode!=="custom" && range.to!==todayISO()) setPreset(range.mode); };
+    f(); const id=setInterval(f,60000); document.addEventListener("visibilitychange",f);
+    return function(){ clearInterval(id); document.removeEventListener("visibilitychange",f); };
+  },[range]);
   const from=range.from, to=range.to;
   const inRange=function(ds){ ds=String(ds||"").slice(0,10); return ds && ds>=from && ds<=to; };
   // Niche + City filters — see the funnel for one category / city at a time.
@@ -5125,7 +5397,7 @@ function SalesMeeting({x,user,open,onToggle,notify,tab}){
   // Always written on top of the newest notes, so nothing a caller just added is lost.
   async function run(k,make){
     if(busy) return; setBusy(k);
-    try{ const p=make(await freshLead(l.ID)||l); if(p){ saveInBackground(p.p); notify(p.msg); setNote(""); setAmt(""); setForm(""); } }
+    try{ const p=make(await freshLead(l.ID,true)||l); if(p){ saveInBackground(p.p); notify(p.msg); setNote(""); setAmt(""); setForm(""); } }
     finally{ setBusy(""); }
   }
   function result(live,patch,status,msg){
@@ -6159,6 +6431,7 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
   const [picker,setPicker]=useState(null);
   // Opened from a button at the top of the card: the box shows right there, not below the call history.
   const [pickerUp,setPickerUp]=useState(false);
+  const [moving,setMoving]=useState(false);     // the box was opened by Reschedule: a new time, not a new call
   const pickerRef=useRef(null);
   useEffect(function(){ if(picker && pickerRef.current) pickerRef.current.scrollIntoView({block:"nearest"}); },[picker,pickerUp]);
   const [dt,setDt]=useState({date:todayISO(),time:"11:00"});
@@ -6201,11 +6474,14 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
       const msg=waMeetingMsg(Object.assign({},lead,{"Meeting Date":ist.date,"Meeting Time":ist.time}), actor||user);
       if(msg) window.open(waLink(lead.Phone,msg),"_blank");
     }
-    if(picker==="meeting") save({Status:"Meeting Booked","Meeting Date":ist.date,"Meeting Time":ist.time},{outcome:"Meeting Booked"});
+    if(picker==="meeting" && moving) save({Status:"Meeting Booked","Meeting Date":ist.date,"Meeting Time":ist.time,"DayBefore Sent":"","1Hr Sent":"","30Min Sent":""},
+      {outcome:"", noStat:true, stay:true, addNote:"📅 Meeting moved to "+whenInTz(zonedToTs(ist.date,ist.time,IST_TZ),IST_TZ), msg:"Meeting moved ✓ (not counted as a call)"});
+    else if(picker==="meeting") save({Status:"Meeting Booked","Meeting Date":ist.date,"Meeting Time":ist.time},{outcome:"Meeting Booked"});
     else if(picker==="followup") save({Status:"Schedule Follow-up","Followup Date":ist.date,"Followup Time":ist.time},{outcome:"Schedule Follow-up"});
-    setPicker(null);
+    setPicker(null); setMoving(false);
   }
   function onOutcomeChange(v){
+    setMoving(false);
     if(v===BUSY_OPT){ setPicker(null); save({"Followup Date":"","Followup Time":"","Followup Sent":""},{outcome:"Call Back", addNote:"⏰ "+BUSY_NOTE, msg:"Busy: moved to Callbacks ⏰"}); return; }
     if(v==="Lost"){
       setOutcome(v); setPicker(null);
@@ -6221,11 +6497,11 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
   // Meeting WhatsApp button: already booked -> send the confirmation; not yet -> pick the time first.
   function waMeetingClick(){
     if(booked && waMeet){ window.open(waLink(lead.Phone,waMeet),"_blank"); return; }
-    setOutcome("Meeting Booked"); setPickerUp(true); setPicker("meeting");
+    setMoving(false); setOutcome("Meeting Booked"); setPickerUp(true); setPicker("meeting");
   }
   function rescheduleMeeting(){
     const cur={date:lead["Meeting Date"]||todayISO(), time:lead["Meeting Time"]||"11:00"};
-    setDt(foreign&&lead["Meeting Date"]?convertDT(cur.date,cur.time,IST_TZ,ltz):cur); setPickerUp(true); setPicker("meeting");
+    setDt(foreign&&lead["Meeting Date"]?convertDT(cur.date,cur.time,IST_TZ,ltz):cur); setMoving(true); setPickerUp(true); setPicker("meeting");
   }
   function cancelMeeting(){
     if(!confirm("Cancel this meeting? It will be removed from the calendar.")) return;
@@ -6258,8 +6534,8 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
 
   const pickerBox=picker &&
         <div ref={pickerRef} data-picker className="bg-indigo-50 rounded-xl p-3 space-y-2">
-          <div className="text-sm font-semibold">{picker==="meeting"?"Book meeting":"Schedule follow-up"}</div>
-          {picker==="meeting" && wa && <div className="text-xs text-indigo-700">On Confirm, WhatsApp opens with the meeting message and Meet link, then you move to the next lead.</div>}
+          <div className="text-sm font-semibold">{picker==="meeting"?(moving?"Move the meeting":"Book meeting"):"Schedule follow-up"}</div>
+          {picker==="meeting" && wa && <div className="text-xs text-indigo-700">On Confirm, WhatsApp opens with the meeting message and Meet link{moving?"":", then you move to the next lead"}.</div>}
           <div className="flex gap-2">
             <input type="date" value={dt.date} onChange={e=>setDt({...dt,date:e.target.value})} className="border rounded-lg px-2 py-1 text-sm flex-1"/>
             <input type="time" value={dt.time} onChange={e=>setDt({...dt,time:e.target.value})} className="border rounded-lg px-2 py-1 text-sm flex-1"/>
@@ -6369,7 +6645,7 @@ function CallCard({lead,user,actor,position,total,onPrev,onNext,onSaved,notify})
 class AppErrorBoundary extends React.Component{
   constructor(p){ super(p); this.state={err:null}; }
   static getDerivedStateFromError(err){ return {err:err}; }
-  componentDidCatch(err){ try{ console.error(err); }catch(e){} }
+  componentDidCatch(err,at){ try{ console.error(err); crmFetch("/oops","POST",JSON.stringify({msg:String((err&&err.message)||err), where:String((at&&at.componentStack)||"").trim().split("\n").slice(0,4).join(" <")})).catch(function(){}); }catch(e){} }
   render(){
     if(!this.state.err) return this.props.children;
     return (
@@ -6386,9 +6662,7 @@ class AppErrorBoundary extends React.Component{
     );
   }
 }
-Promise.race([mapsReady, new Promise(function(r){ setTimeout(r,1500); })]).then(function(){
-  ReactDOM.createRoot(document.getElementById("root")).render(<AppErrorBoundary>{IS_TV?<TVMode/>:<App/>}</AppErrorBoundary>);
-});
+ReactDOM.createRoot(document.getElementById("root")).render(<AppErrorBoundary>{IS_TV?<TVMode/>:<App/>}</AppErrorBoundary>);
 </script>
 
 <script>
